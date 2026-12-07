@@ -26,6 +26,7 @@ from keep.shared.display_names import (
 from keep.shared.errors import AppError
 from keep.incidents.tickets import link_allowed
 from keep.shared.transactions import coordinator, command_result, revision, save_result
+from keep.shared.via import current_via
 from keep.serialization import wire
 from keep.correlation.runtime import resolve_context, reopen_context
 
@@ -88,7 +89,8 @@ def create(tenant_id: str, body: IncidentCreate, request: Request):
                 "created",
                 now,
                 actor["id"],
-                Jsonb(body.model_dump(exclude={"command_id"})),
+                # REV-79: an approved assistant item also records via and proposal_id.
+                Jsonb({**body.model_dump(exclude={"command_id"}), **(current_via() or {})}),
             ),
         )
         update_tokens(conn, tenant_id, incident_id)

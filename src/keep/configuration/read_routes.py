@@ -80,7 +80,7 @@ def _retained_query(table):
 
 def _activity(conn, tenant, kind, resource, revision, now):
     return conn.execute(
-        """SELECT id,kind,command_id,actor_id,actor_label,before_revision,after_revision,changed_fields,recorded_at FROM configuration_activity a
+        """SELECT id,kind,command_id,actor_id,actor_label,before_revision,after_revision,changed_fields,recorded_at,via FROM configuration_activity a
         WHERE tenant_id=%s AND resource_kind=%s AND resource_id=%s AND revision=%s AND (
           recorded_at+interval '2160 hours'>%s
           OR (a.kind='deleted' AND configuration_pending_revision(a.tenant_id,a.resource_kind,a.resource_id,a.revision,true)) OR EXISTS(

@@ -22,6 +22,7 @@ from keep.configuration.image_routes import check_images, lock_images, mark_used
 from keep.shared.display_names import ActorPage, ActorRead, documented, enrich_actors
 from keep.shared.errors import AppError, unavailable
 from keep.shared.transactions import command_result, revision, save_result
+from keep.shared.via import insert_with_via
 from keep.serialization import wire
 
 router = APIRouter(prefix="/api/tenants/{tenant_id}", tags=["configuration"])
@@ -306,8 +307,24 @@ def write_revision(
         ).format(sql.Identifier(TABLES[table])),
         (tenant, resource_id, rev, Jsonb(public(result)), now, actor["id"]),
     )
-    conn.execute(
-        "INSERT INTO configuration_activity(id,tenant_id,resource_kind,resource_id,revision,kind,command_id,actor_id,actor_label,before_revision,after_revision,recorded_at,changed_fields) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+    # REV-79: inside an approved assistant item the activity also records via.
+    query, values = insert_with_via(
+        "configuration_activity",
+        (
+            "id",
+            "tenant_id",
+            "resource_kind",
+            "resource_id",
+            "revision",
+            "kind",
+            "command_id",
+            "actor_id",
+            "actor_label",
+            "before_revision",
+            "after_revision",
+            "recorded_at",
+            "changed_fields",
+        ),
         (
             uuid4(),
             tenant,
@@ -328,6 +345,7 @@ def write_revision(
             ),
         ),
     )
+    conn.execute(query, values)
     conn.execute(
         "UPDATE tenant_view_state SET view_generation=view_generation+1,resource_generation=resource_generation+1 WHERE tenant_id=%s",
         (tenant,),
