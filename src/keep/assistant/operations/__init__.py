@@ -92,7 +92,10 @@ ICONS = frozenset(
 # Kept in the stored proposal but never returned.
 INTERNAL = ("command_id", "expected_revision", "payload", "before")
 PUBLIC_ITEM = ("index", "kind", "target", "fields", "unchanged_fields", "editable", "result")
-MODULES = ("keep.assistant.operations.alerts",)
+MODULES = (
+    "keep.assistant.operations.alerts",
+    "keep.assistant.operations.incidents",
+)
 OPERATIONS: dict[str, "Operation"] = {}
 
 

@@ -408,6 +408,18 @@ ALLOWED = {
     "propose_alert_end_dismissal",
     "propose_alert_note_add",
     "propose_alert_note_edit",
+    "propose_incident_create",
+    "propose_incident_edit",
+    "propose_incident_assign",
+    "propose_incident_investigate",
+    "propose_incident_resolve",
+    "propose_incident_reopen",
+    "propose_incident_link_alerts",
+    "propose_incident_unlink_alerts",
+    "propose_incident_move_alerts",
+    "propose_incident_note_add",
+    "propose_incident_note_edit",
+    "propose_incident_ticket",
 }
 
 
