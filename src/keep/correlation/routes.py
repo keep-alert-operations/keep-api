@@ -56,7 +56,7 @@ def _paging(limit, cursor):
         raise AppError("invalid_query", "Invalid page size or cursor.", 400)
 
 
-def _save(request, tenant, body, rule_id=None, intent=None):
+def _save(request, tenant, body, rule_id=None, intent=None, *, start_enabled=True):
     operation = (
         "create"
         if rule_id is None
@@ -91,7 +91,9 @@ def _save(request, tenant, body, rule_id=None, intent=None):
             revision(previous, body.expected_revision)
         if intent is not None:
             submitted = repo.definition(previous)
-        enabled = intent if intent is not None else previous["enabled"] if previous else True
+        enabled = (
+            intent if intent is not None else previous["enabled"] if previous else start_enabled
+        )
         old_logic = (
             {item["id"]: item["cel"] for item in previous["conditions"]} if previous else None
         )
@@ -126,7 +128,7 @@ def _save(request, tenant, body, rule_id=None, intent=None):
             programs,
             body.command_id,
             previous=previous,
-            enabled=intent,
+            enabled=False if previous is None and not start_enabled else intent,
         )
         return save_result(
             conn,
@@ -150,6 +152,16 @@ def create(tenant_id: str, body: Create, request: Request, response: Response):
     result = _save(request, tenant_id, body)
     response.headers["ETag"] = '"' + result["meta"]["revision"] + '"'
     return result
+
+
+def create_turned_off(tenant_id: str, body: Create, request: Request):
+    """Create a rule turned off, in one transaction (REV-79, assistant 3).
+
+    The assistant's ``rule.create`` runs the create command through here: the same
+    validation, receipt scope, history and publishing as ``POST``, except that the
+    new rule's intent is disabled until a person turns it on.
+    """
+    return _save(request, tenant_id, body, start_enabled=False)
 
 
 @router.put("/{rule_id}")

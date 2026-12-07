@@ -95,6 +95,7 @@ PUBLIC_ITEM = ("index", "kind", "target", "fields", "unchanged_fields", "editabl
 MODULES = (
     "keep.assistant.operations.alerts",
     "keep.assistant.operations.incidents",
+    "keep.assistant.operations.configuration",
 )
 OPERATIONS: dict[str, "Operation"] = {}
 

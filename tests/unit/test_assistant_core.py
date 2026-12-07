@@ -420,15 +420,27 @@ ALLOWED = {
     "propose_incident_note_add",
     "propose_incident_note_edit",
     "propose_incident_ticket",
+    "propose_maintenance_create",
+    "propose_maintenance_edit",
+    "propose_maintenance_enable",
+    "propose_maintenance_disable",
+    "propose_preset_create",
+    "propose_preset_edit",
+    "propose_dashboard_create",
+    "propose_dashboard_add_panel",
+    "propose_dashboard_edit_panel",
+    "propose_rule_create",
+    "propose_rule_edit",
+    "propose_rule_enable",
+    "propose_rule_disable",
 }
 
 
 def test_tool_set_is_closed_and_has_nothing_from_the_never_list():
     """Requirements: REV-79; assistant 3 and 10 (A13)."""
     names = set(tools.registry_names())
-    assert ALLOWED <= names
-    # Other change packages add their operations here; nothing else may appear.
-    assert all(name in ALLOWED or name.startswith("propose_") for name in names)
+    # Exactly the approved set: a new tool must be added here on purpose.
+    assert names == ALLOWED
     never = (
         "delete",
         "remove",
