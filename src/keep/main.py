@@ -108,6 +108,12 @@ def create_app(settings=None, db=None):
             app.state.settings.servicenow_url,
             development=app.state.settings.environment == "development",
         )
+        from keep.assistant.runtime import configure as configure_assistant
+
+        # REV-79: without usable KEEP_ASSISTANT_* settings the assistant is off; start-up
+        # logs one warning naming the setting and never fails here.
+        app.state.assistant = configure_assistant(app.state.settings)
+        owned_assistant = app.state.assistant
         app.state.live_registry = LiveRegistry()
         listener = (
             asyncio.create_task(redis_listener(app.state.settings, app.state.live_registry))
@@ -141,6 +147,8 @@ def create_app(settings=None, db=None):
                 with suppress(asyncio.CancelledError):
                     await listener
             await app.state.ticket_counts.close()
+            if owned_assistant:
+                await owned_assistant.close()
             if owned_recovery_store:
                 owned_recovery_store.close()
             if owned_search_client:
@@ -231,6 +239,9 @@ def create_app(settings=None, db=None):
     from keep.visibility.routes import router as visibility_registry
 
     app.include_router(visibility_registry)
+    from keep.assistant.routes import router as assistant
+
+    app.include_router(assistant)
     return app
 
 

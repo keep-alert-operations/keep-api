@@ -39,6 +39,7 @@ VIEWS = frozenset(
         "reports",
         "admin",
         "sign_in",
+        "assistant",
         "other",
     }
 )

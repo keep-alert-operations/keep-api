@@ -1,0 +1,530 @@
+"""One assistant turn: a user message and the reply, streamed (REV-79, assistant 4 and 5).
+
+The turn runs inside the user's request; nothing continues after it (worker scope 3).
+Its budget is 90 seconds, at most 12 tool calls and 60 seconds per model call. No
+database transaction is held across a model call: each unit runs in a worker thread
+under its own 10-second budget, as the live events stream does. If the client goes
+away the turn is cancelled and whatever finished is kept.
+
+The stream sends ``turn`` (the stored user message), ``step`` events as tools run,
+then ``message`` (the stored reply), ``proposal`` when the reply prepared a change,
+``error`` when the turn failed, and ``done``; ``: ping`` every 15 seconds. A message
+retried with the same ``command_id`` replays the stored turn as the same events
+without calling the model.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+import json
+import logging
+from time import monotonic
+
+import anyio
+from pydantic import ValidationError
+
+from keep.access import authorize
+from keep.cel import CELUnavailableError, CELValidationError
+from keep.observability import log_event
+from keep.request_budget import request_budget
+from keep.shared.errors import AppError
+from keep.shared.transactions import command_result, save_result
+
+from keep.assistant import blocks, prompt, store, views
+from keep.assistant.providers import MODEL_CALL_SECONDS, ModelUnavailable
+from keep.assistant.runtime import MODEL_SECONDS, TOOL_CALLS, TURNS, running
+from keep.assistant.tools import ToolRefused, available, error_text, registry_names, result_text
+
+log = logging.getLogger("keep.assistant")
+
+TURN_SECONDS = 90
+MAX_TOOL_CALLS = 12
+HISTORY = 20
+PING_SECONDS = 15
+DB_SECONDS = 10
+EVENT_LIMIT = 60 * 1024
+# A turn still marked running after this long was cut off (the process ended).
+STALE_SECONDS = TURN_SECONDS + 30
+ERRORS = {
+    "assistant_model_unavailable": "The assistant can't reach its model right now.",
+    "assistant_timeout": "The assistant took too long to answer.",
+    "assistant_tool_limit": "The assistant needed too many steps for one message.",
+    "assistant_failed": "The assistant couldn't finish this answer.",
+}
+END = object()
+PING = ": ping\n\n"
+
+
+class TurnFailed(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def event(name, data):
+    return f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'), default=str)}\n\n"
+
+
+def proposal_event(view):
+    text = event("proposal", {"proposal": view})
+    if len(text.encode()) > EVENT_LIMIT:
+        return event("proposal", {"proposal_id": view["id"], "truncated": True})
+    return text
+
+
+def error_event(code):
+    return event("error", {"code": code, "message": ERRORS[code]})
+
+
+def scope(tenant, actor):
+    return f"{tenant}:{actor['id']}:assistant-message"
+
+
+def fingerprint(chat_id, body):
+    return {"target": chat_id, **body.model_dump()}
+
+
+@dataclass
+class Turn:
+    request: object
+    tenant_id: str
+    chat_id: str
+    actor: dict
+    role: str
+    tenant: dict
+    command_id: str
+    user_message: dict
+    screen: dict
+    history: list
+    known: set
+    steps: list = field(default_factory=list)
+    blocks: list = field(default_factory=list)
+    new_refs: set = field(default_factory=set)
+    proposal: dict | None = None
+    tool_calls: int = 0
+    model_seconds: float = 0.0
+
+    @property
+    def actor_id(self):
+        return str(self.actor["id"])
+
+
+# Units of work (worker threads) ----------------------------------------------------
+
+
+def _stale(turn_state, now):
+    started = turn_state.get("started_at")
+    if not started:
+        return True
+    return now - datetime.fromisoformat(started) > timedelta(seconds=STALE_SECONDS)
+
+
+def replay_events(conn, tenant, principal, chat_id, stored):
+    """The stored turn as stream events, or raise 409 while it still runs."""
+    now = store.now(conn)
+    user = store.message(conn, tenant, chat_id, stored["data"]["message_id"])
+    if user is None:
+        raise AppError(*store.CHAT_NOT_FOUND)
+    state = user["body"].get("turn") or {}
+    if state.get("state") == "running" and not _stale(state, now):
+        raise running()
+    events = [event("turn", {"user_message": views.message(user)})]
+    reply = (
+        store.message(conn, tenant, chat_id, state["assistant_message_id"])
+        if state.get("assistant_message_id")
+        else None
+    )
+    if reply is not None:
+        for step in reply["body"].get("steps", []):
+            events.append(event("step", {**step, "state": "running"}))
+            events.append(event("step", step))
+        events.append(event("message", {"message": views.message(reply)}))
+    if state.get("proposal_id"):
+        row = store.proposal(conn, tenant, principal, state["proposal_id"])
+        events.append(proposal_event(views.proposal(row, now)))
+    code = state.get("error") or ("assistant_failed" if state.get("state") == "running" else None)
+    if code:
+        events.append(error_event(code))
+    events.append(event("done", {}))
+    return events
+
+
+def lookup(request, tenant, chat_id, body):
+    """Authorize and check the chat; (actor, replayed events or None)."""
+    with request.app.state.db.transaction() as conn:
+        actor, _, _ = authorize(conn, request, tenant, mutation=True)
+        store.chat(conn, tenant, actor["id"], chat_id)
+        stored, _ = command_result(
+            conn, scope(tenant, actor), body.command_id, fingerprint(chat_id, body)
+        )
+        if stored is not None:
+            return actor, replay_events(conn, tenant, actor["id"], chat_id, stored)
+        return actor, None
+
+
+def _known(conn, tenant, chat_id):
+    rows = conn.execute(
+        "SELECT body->'refs' AS refs FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s"
+        " AND role='assistant'",
+        (tenant, chat_id),
+    ).fetchall()
+    return {tuple(ref) for row in rows for ref in (row["refs"] or ())}
+
+
+def _history(conn, tenant, chat_id):
+    rows = store.messages(conn, tenant, chat_id, last=HISTORY)
+    proposals = {str(row["message_id"]): row for row in store.proposals(conn, tenant, chat_id)}
+    now = store.now(conn)
+    result = []
+    for row in rows:
+        body = row["body"]
+        if row["role"] == "user":
+            result.append({"role": "user", "text": body.get("text", "")})
+            continue
+        text = body.get("model_text") or blocks.plain(body.get("blocks"))
+        proposal = proposals.get(str(row["id"]))
+        if proposal is not None:
+            text += f"\n\n[Prepared change: {proposal['title']} ({views.state_of(proposal, now)})]"
+        if text.strip():
+            result.append({"role": "assistant", "text": text.strip()})
+    # The conversation starts with a user message (Anthropic requires it): replies whose
+    # question fell outside the window are left out. History holds no tool calls.
+    first = next((i for i, entry in enumerate(result) if entry["role"] == "user"), len(result))
+    return result[first:]
+
+
+def begin(request, tenant, chat_id, body):
+    """Store the user message (with its receipt); the new Turn, or replayed events."""
+    with request.app.state.db.transaction() as conn:
+        actor, _, role = authorize(conn, request, tenant, mutation=True)
+        chat = store.chat(conn, tenant, actor["id"], chat_id, lock=True)
+        key = scope(tenant, actor)
+        stored, fp = command_result(conn, key, body.command_id, fingerprint(chat_id, body))
+        if stored is not None:
+            return replay_events(conn, tenant, actor["id"], chat_id, stored)
+        tenant_row = conn.execute(
+            "SELECT id,kind,name FROM tenants WHERE id=%s", (tenant,)
+        ).fetchone()
+        label, screen = prompt.read_screen(conn, tenant, body.context.model_dump())
+        first = conn.execute(
+            "SELECT NOT EXISTS(SELECT 1 FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s"
+            " AND role='user') AS first",
+            (tenant, chat_id),
+        ).fetchone()["first"]
+        now = store.now(conn)
+        user = store.insert_message(
+            conn,
+            tenant,
+            chat_id,
+            "user",
+            {
+                "text": body.text,
+                "context_label": label,
+                "screen": screen,
+                "turn": {"state": "running", "started_at": now.isoformat()},
+            },
+            body.command_id,
+        )
+        title = store.title_from(body.text) if first and chat["title"] == store.NEW_CHAT else None
+        store.touch(conn, tenant, chat_id, title)
+        save_result(
+            conn, key, body.command_id, fp, {"data": {"message_id": str(user["id"])}, "meta": {}}
+        )
+        return Turn(
+            request=request,
+            tenant_id=tenant,
+            chat_id=chat_id,
+            actor=dict(actor),
+            role=role,
+            tenant={"kind": tenant_row["kind"], "name": tenant_row["name"]},
+            command_id=body.command_id,
+            user_message=user,
+            screen=screen,
+            history=_history(conn, tenant, chat_id),
+            known=_known(conn, tenant, chat_id),
+        )
+
+
+def fitted(steps, content):
+    """Blocks whose ``message`` event stays under the stream's event bound: display
+    blocks are dropped from the end first, then text."""
+    content = list(content)
+    while content and len(json.dumps({"steps": steps, "blocks": content}, default=str)) > (
+        EVENT_LIMIT - 2048
+    ):
+        content.pop()
+    return content
+
+
+def finish(turn, *, text=None, error=None, outcome):
+    """Store the reply and the turn's result; (message view, proposal view)."""
+    with request_budget(DB_SECONDS), turn.request.app.state.db.transaction() as conn:
+        actor, _, _ = authorize(conn, turn.request, turn.tenant_id)
+        store.chat(conn, turn.tenant_id, actor["id"], turn.chat_id, lock=True)
+        reply = proposal = None
+        if text is not None or turn.steps:
+            content = blocks.text_blocks(text, turn.known) if text else []
+            reply = store.insert_message(
+                conn,
+                turn.tenant_id,
+                turn.chat_id,
+                "assistant",
+                {
+                    "steps": turn.steps,
+                    "blocks": fitted(turn.steps, content + turn.blocks),
+                    "refs": sorted(list(ref) for ref in turn.new_refs),
+                    "model_text": blocks.clean(text) if text else "",
+                },
+                turn.command_id,
+            )
+        if reply is not None and turn.proposal is not None and error is None:
+            proposal = store.insert_proposal(
+                conn,
+                turn.tenant_id,
+                turn.chat_id,
+                reply["id"],
+                actor["id"],
+                turn.proposal["title"],
+                turn.proposal,
+            )
+        body = dict(turn.user_message["body"])
+        body["turn"] = {
+            **body["turn"],
+            "state": outcome,
+            "error": error,
+            "assistant_message_id": str(reply["id"]) if reply else None,
+            "proposal_id": str(proposal["id"]) if proposal else None,
+        }
+        store.update_body(conn, turn.tenant_id, turn.chat_id, turn.user_message["id"], body)
+        store.touch(conn, turn.tenant_id, turn.chat_id)
+        now = store.now(conn)
+        return (
+            views.message(reply) if reply else None,
+            views.proposal(proposal, now) if proposal else None,
+        )
+
+
+def run_tool(tool, turn, args):
+    with request_budget(DB_SECONDS):
+        return tool.run(turn, args)
+
+
+# The turn loop -------------------------------------------------------------------
+
+
+class Runner:
+    def __init__(self, turn, assistant, queue):
+        self.turn, self.assistant, self.queue = turn, assistant, queue
+        self.names = set(registry_names())
+
+    async def put(self, text):
+        await self.queue.put(text)
+
+    async def step(self, step):
+        self.turn.steps = [s for s in self.turn.steps if s["id"] != step["id"]] + [dict(step)]
+        await self.put(event("step", step))
+
+    async def call(self, tools, call, deadline):
+        turn = self.turn
+        TOOL_CALLS.labels(call.name if call.name in self.names else "refused").inc()
+        tool = tools.get(call.name)
+        if tool is None:
+            return error_text(call.name, "This tool doesn't exist or isn't available to this user.")
+        if tool.kind == "propose" and turn.proposal is not None:
+            return error_text(call.name, "A change was already prepared in this message.")
+        try:
+            args = tool.Args.model_validate(call.arguments)
+        except ValidationError as error:
+            paths = sorted({".".join(map(str, e["loc"])) or "arguments" for e in error.errors()})
+            return error_text(call.name, "Invalid arguments: " + ", ".join(paths))
+        step = None
+        if tool.label:
+            step = {"id": f"step-{len(turn.steps) + 1}", "state": "running", "label": tool.label}
+            if tool.detail:
+                step["detail"], step["detail_kind"] = tool.detail(args)
+            await self.step(step)
+        left = deadline - monotonic()
+        try:
+            if left <= 0:
+                raise TimeoutError
+            outcome = await asyncio.wait_for(asyncio.to_thread(run_tool, tool, turn, args), left)
+        except TimeoutError:
+            if step:
+                await self.step({**step, "state": "failed"})
+            raise TurnFailed("assistant_timeout") from None
+        except (ToolRefused, AppError, CELValidationError, CELUnavailableError) as error:
+            if step:
+                await self.step({**step, "state": "failed"})
+            if isinstance(error, ToolRefused):
+                message = str(error)
+            elif isinstance(error, AppError):
+                message = f"{error.code}: {error.message}"
+            elif isinstance(error, CELValidationError):
+                message = "invalid_cel: The CEL expression is invalid."
+            else:
+                message = "cel_unavailable: CEL checking is unavailable right now."
+            return error_text(call.name, message)
+        if step:
+            await self.step({**step, "state": "done"})
+        refs = {(kind, str(identifier)) for kind, identifier in outcome.refs}
+        turn.known |= refs
+        turn.new_refs |= refs
+        turn.blocks += outcome.blocks
+        if outcome.proposal is not None:
+            turn.proposal = outcome.proposal
+        return result_text(call.name, outcome.data)
+
+    async def model(self, system, messages, specs, deadline):
+        left = deadline - monotonic()
+        if left <= 0:
+            raise TurnFailed("assistant_timeout")
+        limit = min(MODEL_CALL_SECONDS, left)
+        started = monotonic()
+        try:
+            async with asyncio.timeout(limit):
+                return await self.assistant.client.complete(system, messages, specs, timeout=limit)
+        except TimeoutError:
+            turn_over = left <= MODEL_CALL_SECONDS
+            raise TurnFailed(
+                "assistant_timeout" if turn_over else "assistant_model_unavailable"
+            ) from None
+        except ModelUnavailable:
+            raise TurnFailed("assistant_model_unavailable") from None
+        finally:
+            spent = monotonic() - started
+            self.turn.model_seconds += spent
+            MODEL_SECONDS.labels(self.assistant.provider).observe(spent)
+
+    async def run(self):
+        turn = self.turn
+        started = monotonic()
+        deadline = started + TURN_SECONDS
+        outcome, error, storing = "failed", None, None
+        try:
+            tools = available(turn.request, turn.role)
+            specs = [tool.spec() for tool in tools.values()]
+            system = prompt.system_prompt(
+                actor=turn.actor, role=turn.role, tenant=turn.tenant, screen=turn.screen
+            )
+            messages = list(turn.history)
+            while True:
+                reply = await self.model(system, messages, specs, deadline)
+                if not reply.tool_calls:
+                    break
+                messages.append(
+                    {"role": "assistant", "text": reply.text, "tool_calls": list(reply.tool_calls)}
+                )
+                for call in reply.tool_calls:
+                    turn.tool_calls += 1
+                    if turn.tool_calls > MAX_TOOL_CALLS:
+                        raise TurnFailed("assistant_tool_limit")
+                    content = await self.call(tools, call, deadline)
+                    messages.append(
+                        {"role": "tool", "id": call.id, "name": call.name, "content": content}
+                    )
+            outcome = "proposed" if turn.proposal is not None else "answered"
+            # Shielded: its thread commits even if the client leaves meanwhile.
+            storing = asyncio.ensure_future(
+                asyncio.to_thread(finish, turn, text=reply.text, outcome="done")
+            )
+            message, proposal = await asyncio.shield(storing)
+            await self.put(event("message", {"message": message}))
+            if proposal is not None:
+                await self.put(proposal_event(proposal))
+        except asyncio.CancelledError:
+            if storing is not None:
+                # The client left while the reply was being stored: once it commits,
+                # the turn is finished and is not finished a second time.
+                try:
+                    await storing
+                except Exception:
+                    storing = None
+            if storing is None:
+                outcome = "cancelled"
+                try:
+                    await asyncio.to_thread(finish, turn, error=None, outcome="cancelled")
+                except Exception:
+                    pass
+            raise
+        except Exception as failure:
+            error = failure.code if isinstance(failure, TurnFailed) else "assistant_failed"
+            outcome = "failed"
+            try:
+                message, _ = await asyncio.to_thread(finish, turn, error=error, outcome="failed")
+                if message is not None:
+                    await self.put(event("message", {"message": message}))
+            except Exception:
+                pass
+            await self.put(error_event(error))
+        finally:
+            TURNS.labels(outcome).inc()
+            log_event(
+                log,
+                "assistant_turn",
+                ok=False if outcome == "failed" else None,
+                chat_id=turn.chat_id,
+                turn_id=str(turn.user_message["id"]),
+                outcome=outcome,
+                error_code=error,
+                steps=len(turn.steps),
+                tool_calls=turn.tool_calls,
+                model_seconds=round(turn.model_seconds, 3),
+                duration=round(monotonic() - started, 3),
+            )
+        await self.put(event("done", {}))
+        await self.put(END)
+
+
+class TurnStream:
+    """The turn's event stream. Closing it (the client left or the response ended)
+    cancels the turn; nothing runs after the request."""
+
+    def __init__(self, request, turn, assistant, admission):
+        self.request, self.turn, self.assistant, self.admission = (
+            request,
+            turn,
+            assistant,
+            admission,
+        )
+        self.producer = None
+
+    def close(self):
+        if self.producer is not None and not self.producer.done():
+            self.producer.cancel()
+        self.admission.release()
+
+    async def events(self):
+        queue = asyncio.Queue()
+        try:
+            yield event("turn", {"user_message": views.message(self.turn.user_message)})
+            self.producer = asyncio.create_task(Runner(self.turn, self.assistant, queue).run())
+            pinged = monotonic()
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=1)
+                except TimeoutError:
+                    item = None
+                if item is END:
+                    break
+                if item is not None:
+                    yield item
+                if monotonic() - pinged >= PING_SECONDS:
+                    yield PING
+                    pinged = monotonic()
+                if item is None and await self.request.is_disconnected():
+                    break
+        finally:
+            producer = self.producer
+            if producer is not None and not producer.done():
+                producer.cancel()
+                # The cancelled turn stores what finished before the response ends.
+                with anyio.CancelScope(shield=True):
+                    await asyncio.wait({producer}, timeout=DB_SECONDS + 5)
+            self.admission.release()
+
+
+async def replay(events):
+    for item in events:
+        yield item

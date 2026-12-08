@@ -1,0 +1,177 @@
+"""Chats, messages and proposals in PostgreSQL (REV-79, assistant 5 and 9).
+
+Every function runs inside a unit the caller opened with ``authorize``, so row-level
+security already limits rows to the tenant. Chats belong to one user: every query
+here also filters by the chat's ``principal_id``. A chat whose last activity
+(``updated_at``) is more than 30 days old is hidden at read time, whether or not the
+operating team has deleted it yet (SC 19). Keep never deletes chats, messages or
+proposals; the team's retention role does.
+"""
+
+from __future__ import annotations
+
+from uuid import uuid4
+
+from psycopg.types.json import Jsonb
+
+from keep.serialization import wire
+from keep.shared.errors import AppError
+
+WINDOW = "30 days"
+LIST_LIMIT = 50
+PROPOSAL_MINUTES = 60
+NEW_CHAT = "New chat"
+TITLE_LENGTH = 60
+
+CHAT_NOT_FOUND = ("not_found", "Chat unavailable.", 404)
+PROPOSAL_NOT_FOUND = ("not_found", "Proposal unavailable.", 404)
+
+
+def now(conn):
+    return conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+
+
+def chat(conn, tenant, principal, chat_id, *, lock=False):
+    row = conn.execute(
+        "SELECT * FROM assistant_chats WHERE tenant_id=%s AND id=%s AND principal_id=%s"
+        f" AND updated_at>clock_timestamp()-interval '{WINDOW}'" + (" FOR UPDATE" if lock else ""),
+        (tenant, chat_id, principal),
+    ).fetchone()
+    if row is None:
+        raise AppError(*CHAT_NOT_FOUND)
+    return row
+
+
+def chats(conn, tenant, principal):
+    return conn.execute(
+        f"""SELECT c.*,
+          (SELECT count(*) FROM assistant_proposals p, jsonb_array_elements(p.items->'items') i
+            WHERE p.tenant_id=c.tenant_id AND p.chat_id=c.id
+            AND i->'result'->>'outcome'='applied') AS applied_items,
+          (SELECT count(*) FROM assistant_proposals p WHERE p.tenant_id=c.tenant_id
+            AND p.chat_id=c.id AND p.state='pending' AND p.expires_at>clock_timestamp())
+            AS pending_proposals
+        FROM assistant_chats c WHERE c.tenant_id=%s AND c.principal_id=%s
+        AND c.updated_at>clock_timestamp()-interval '{WINDOW}'
+        ORDER BY c.updated_at DESC,c.id DESC LIMIT {LIST_LIMIT}""",
+        (tenant, principal),
+    ).fetchall()
+
+
+def create_chat(conn, tenant, principal):
+    return conn.execute(
+        """INSERT INTO assistant_chats(id,tenant_id,principal_id,title,created_at,updated_at)
+        VALUES(%s,%s,%s,%s,clock_timestamp(),clock_timestamp()) RETURNING *""",
+        (uuid4(), tenant, principal, NEW_CHAT),
+    ).fetchone()
+
+
+def touch(conn, tenant, chat_id, title=None):
+    conn.execute(
+        "UPDATE assistant_chats SET updated_at=greatest(updated_at,clock_timestamp()),"
+        "title=coalesce(%s,title) WHERE tenant_id=%s AND id=%s",
+        (title, tenant, chat_id),
+    )
+
+
+def title_from(text):
+    line = " ".join(text.split())
+    return line if len(line) <= TITLE_LENGTH else line[: TITLE_LENGTH - 1].rstrip() + "…"
+
+
+def messages(conn, tenant, chat_id, *, last=None):
+    if last is None:
+        return conn.execute(
+            "SELECT * FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s ORDER BY seq",
+            (tenant, chat_id),
+        ).fetchall()
+    rows = conn.execute(
+        "SELECT * FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s ORDER BY seq DESC"
+        " LIMIT %s",
+        (tenant, chat_id, last),
+    ).fetchall()
+    return rows[::-1]
+
+
+def message(conn, tenant, chat_id, message_id):
+    return conn.execute(
+        "SELECT * FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s AND id=%s",
+        (tenant, chat_id, message_id),
+    ).fetchone()
+
+
+def insert_message(conn, tenant, chat_id, role, body, command_id=None):
+    """Append a message; the caller holds the chat row lock, which orders ``seq``."""
+    seq = conn.execute(
+        "SELECT coalesce(max(seq)+1,0) AS seq FROM assistant_messages WHERE tenant_id=%s"
+        " AND chat_id=%s",
+        (tenant, chat_id),
+    ).fetchone()["seq"]
+    return conn.execute(
+        """INSERT INTO assistant_messages(id,tenant_id,chat_id,seq,role,body,command_id,created_at)
+        VALUES(%s,%s,%s,%s,%s,%s,%s,clock_timestamp()) RETURNING *""",
+        (uuid4(), tenant, chat_id, seq, role, Jsonb(wire(body)), command_id),
+    ).fetchone()
+
+
+def update_body(conn, tenant, chat_id, message_id, body):
+    conn.execute(
+        "UPDATE assistant_messages SET body=%s WHERE tenant_id=%s AND chat_id=%s AND id=%s",
+        (Jsonb(wire(body)), tenant, chat_id, message_id),
+    )
+
+
+def proposals(conn, tenant, chat_id):
+    return conn.execute(
+        "SELECT * FROM assistant_proposals WHERE tenant_id=%s AND chat_id=%s"
+        " ORDER BY created_at,id",
+        (tenant, chat_id),
+    ).fetchall()
+
+
+def proposal(conn, tenant, principal, proposal_id, *, lock=False):
+    """The caller's proposal in a chat that is still visible, else 404."""
+    row = conn.execute(
+        f"""SELECT p.* FROM assistant_proposals p JOIN assistant_chats c
+          ON c.tenant_id=p.tenant_id AND c.id=p.chat_id
+        WHERE p.tenant_id=%s AND p.id=%s AND p.principal_id=%s AND c.principal_id=%s
+        AND c.updated_at>clock_timestamp()-interval '{WINDOW}'"""
+        + (" FOR UPDATE OF p" if lock else ""),
+        (tenant, proposal_id, principal, principal),
+    ).fetchone()
+    if row is None:
+        raise AppError(*PROPOSAL_NOT_FOUND)
+    return row
+
+
+def insert_proposal(conn, tenant, chat_id, message_id, principal, title, document):
+    return conn.execute(
+        f"""INSERT INTO assistant_proposals(id,tenant_id,chat_id,message_id,principal_id,state,
+          title,items,created_at,expires_at)
+        VALUES(%s,%s,%s,%s,%s,'pending',%s,%s,clock_timestamp(),
+          clock_timestamp()+interval '{PROPOSAL_MINUTES} minutes') RETURNING *""",
+        (uuid4(), tenant, chat_id, message_id, principal, title, Jsonb(wire(document))),
+    ).fetchone()
+
+
+def update_proposal(conn, tenant, proposal_id, *, state=None, document=None, decided=False):
+    return conn.execute(
+        """UPDATE assistant_proposals SET state=coalesce(%s,state),items=coalesce(%s,items),
+          decided_at=CASE WHEN %s THEN coalesce(decided_at,clock_timestamp()) ELSE decided_at END
+        WHERE tenant_id=%s AND id=%s RETURNING *""",
+        (
+            state,
+            Jsonb(wire(document)) if document is not None else None,
+            decided,
+            tenant,
+            proposal_id,
+        ),
+    ).fetchone()
+
+
+def record_result(conn, tenant, proposal_id, index, result):
+    """Store one item's result as soon as it finishes (assistant 6)."""
+    conn.execute(
+        "UPDATE assistant_proposals SET items=jsonb_set(items,%s,%s) WHERE tenant_id=%s AND id=%s",
+        (["items", str(index), "result"], Jsonb(wire(result)), tenant, proposal_id),
+    )
