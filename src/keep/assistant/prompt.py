@@ -167,6 +167,14 @@ def system_prompt(*, actor, role, tenant, screen, now=None):
         "- Use at most 12 tool calls for one message.",
         "",
         f"Alert filters are Keep CEL ({profile}). Fields: {fields}.",
+        "The status people see in Keep (Firing, Acknowledged, Resolved) is display_status: "
+        "Firing means firing with no owner and Acknowledged means firing with an owner."
+        + (
+            " acknowledged, acknowledged_by and acknowledged_at are what a v1 sender "
+            "reported, not Keep's status."
+            if "acknowledged (" in fields
+            else ""
+        ),
     ]
     if tenant["kind"] == "global":
         lines.append(

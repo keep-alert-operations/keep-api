@@ -915,3 +915,21 @@ def test_pending_proposal_past_expiry_reads_expired_and_approving_never_expires(
         "can_undo",
     }
     assert set(view["items"][0]) == {"index", "kind", "target", "fields"}  # internals hidden
+
+
+def test_prompt_says_which_field_is_keeps_status():
+    """Requirements: REV-79; assistant 4 (read tools and filters).
+
+    The feed profile lists both display_status and the v1 sender's acknowledged; a
+    model that filtered on acknowledged would treat owned alerts as still open.
+    """
+    from keep.assistant.prompt import system_prompt
+
+    text = system_prompt(
+        actor={"display_name": "Dana", "id": str(uuid4())},
+        role="edit",
+        tenant={"name": "Global", "kind": "global"},
+        screen={},
+    )
+    assert "status people see in Keep (Firing, Acknowledged, Resolved) is display_status" in text
+    assert "Firing means firing with no owner" in text
