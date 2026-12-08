@@ -38,6 +38,11 @@ def slow(seconds, reply=None):
     return {"delay": seconds, **(reply or text("late"))}
 
 
+def held(gate, reply=None):
+    """A reply sent only once ``gate`` (a ``threading.Event``) is set: no timer to race."""
+    return {"hold": gate, **(reply or text("late"))}
+
+
 def malformed():
     return {"malformed": True}
 
@@ -115,6 +120,8 @@ class FakeModel:
                     reply = fake.script.pop(0) if fake.script else text("Done.")
                 if reply.get("delay"):
                     time.sleep(reply["delay"])
+                if reply.get("hold") is not None:
+                    reply["hold"].wait(30)
                 if reply.get("status"):
                     self._send(reply["status"], {"error": {"message": "refused"}})
                 elif reply.get("malformed"):

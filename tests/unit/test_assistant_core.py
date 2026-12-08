@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 import json
@@ -35,7 +36,7 @@ from keep.config import ASSISTANT_PROVIDERS, AssistantEndpoint, Settings
 from keep.observability.metrics import REGISTRY
 from keep.shared.errors import AppError
 
-from assistant_fake_model import FakeModel, malformed, refuse, slow, text, tools as calls
+from assistant_fake_model import FakeModel, held, malformed, refuse, slow, text, tools as calls
 
 NOW = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 ALERTS = [str(uuid4()) for _ in range(4)]
@@ -824,6 +825,111 @@ def test_message_context_is_closed():
                 json={"command_id": str(uuid4()), "text": "hi", "context": context},
             )
             assert answer.status_code == 422, context
+
+
+# A14 through the route: a full process, and the rest of Keep keeps answering ---------
+
+
+def turns_in_memory(monkeypatch):
+    """Message POSTs run the real route with the turn kept in memory. Each chat
+    belongs to its own person, so every turn is admitted for a different user."""
+    people = {}
+
+    def lookup(request, tenant, chat_id, body):
+        return {"id": people.setdefault(chat_id, str(uuid4()))}, None
+
+    def begin(request, tenant, chat_id, body):
+        started = new_turn(request)
+        started.chat_id = chat_id
+        started.actor = {"id": people[chat_id], "display_name": "Dana"}
+        return started
+
+    monkeypatch.setattr(turn, "lookup", lookup)
+    monkeypatch.setattr(turn, "begin", begin)
+
+
+def send_message(client):
+    return client.post(
+        f"{BASE}/chats/{uuid4()}/messages",
+        json={"command_id": str(uuid4()), "text": "hi", "context": {"section": "alerts"}},
+    )
+
+
+def wait_for(condition, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.02)
+
+
+def test_ninth_concurrent_turn_answers_429_busy_with_retry_after_10(memory, scripted, monkeypatch):
+    """Requirements: REV-79; assistant 4 and 10; reliability operations 10 (A14: 429
+    busy, Retry-After 10; the 3-second wait for a slot is scaled down)."""
+    turns_in_memory(monkeypatch)
+    full = runtime.SLOTS
+    gate = threading.Event()  # the model answers only once the ninth has been refused
+    with FakeModel([held(gate, text("Here.")) for _ in range(full)]) as fake:
+        assistant = runtime.Assistant(client_for("openai", fake), slot_wait=0.3)
+        with app_client(assistant) as client, ThreadPoolExecutor(full) as pool:
+            try:
+                running = [pool.submit(send_message, client) for _ in range(full)]
+                # Every admitted turn is waiting on the model, holding its slot.
+                wait_for(lambda: len(fake.requests) == full, seconds=30)
+                started = time.monotonic()
+                ninth = send_message(client)
+                waited = time.monotonic() - started
+                assert not any(answer.done() for answer in running)
+            finally:
+                gate.set()
+            finished = [answer.result(timeout=30) for answer in running]
+            client.portal.call(assistant.close)
+    assert ninth.status_code == 429
+    assert ninth.json()["error"]["code"] == "assistant_busy"
+    assert ninth.headers["retry-after"] == "10"
+    assert ninth.json()["error"]["retry_after_seconds"] == 10
+    assert waited >= 0.3  # it waited for a slot before giving up
+    assert len(fake.requests) == full  # the ninth never reached the model
+    for answer in finished:
+        assert answer.status_code == 200
+        assert [name for name, _ in parse(answer.text.split("\n\n")[:-1])] == [
+            "turn",
+            "message",
+            "done",
+        ]
+    assert [state["state"] for state in memory.turn_states] == ["done"] * full
+    assert assistant.slots._value == full and not assistant.running
+
+
+def test_other_routes_answer_while_a_turn_waits_on_a_slow_model(memory, scripted, monkeypatch):
+    """Requirements: REV-79; assistant 4 and 10 (A14: other routes keep answering)."""
+    turns_in_memory(monkeypatch)
+    gate = threading.Event()  # the model answers only after the other routes did
+    with FakeModel([held(gate, text("Here."))]) as fake:
+        assistant = runtime.Assistant(client_for("openai", fake))
+        with app_client(assistant) as client, ThreadPoolExecutor(1) as pool:
+            try:
+                pending = pool.submit(send_message, client)
+                wait_for(lambda: fake.requests, seconds=30)  # the turn is in its model call
+                answers, took = {}, {}
+                for path in (f"{BASE}/status", "/livez"):
+                    started = time.monotonic()
+                    answers[path] = client.get(path)
+                    took[path] = time.monotonic() - started
+                assert not pending.done()  # the turn was still waiting meanwhile
+            finally:
+                gate.set()
+            turned = pending.result(timeout=30)
+            client.portal.call(assistant.close)
+    assert answers[f"{BASE}/status"].status_code == 200
+    assert answers[f"{BASE}/status"].json()["data"]["enabled"] is True
+    assert answers["/livez"].json() == {"status": "alive"}
+    assert max(took.values()) < 1, took
+    assert turned.status_code == 200
+    assert [name for name, _ in parse(turned.text.split("\n\n")[:-1])] == [
+        "turn",
+        "message",
+        "done",
+    ]
 
 
 # Configuration and the providers -------------------------------------------------
