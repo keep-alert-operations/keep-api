@@ -189,7 +189,10 @@ def _history(conn, tenant, chat_id):
             text += f"\n\n[Prepared change: {proposal['title']} ({views.state_of(proposal, now)})]"
         if text.strip():
             result.append({"role": "assistant", "text": text.strip()})
-    return result
+    # The conversation starts with a user message (Anthropic requires it): replies whose
+    # question fell outside the window are left out. History holds no tool calls.
+    first = next((i for i, entry in enumerate(result) if entry["role"] == "user"), len(result))
+    return result[first:]
 
 
 def begin(request, tenant, chat_id, body):
@@ -398,7 +401,7 @@ class Runner:
         turn = self.turn
         started = monotonic()
         deadline = started + TURN_SECONDS
-        outcome, error = "failed", None
+        outcome, error, storing = "failed", None, None
         try:
             tools = available(turn.request, turn.role)
             specs = [tool.spec() for tool in tools.values()]
@@ -422,18 +425,28 @@ class Runner:
                         {"role": "tool", "id": call.id, "name": call.name, "content": content}
                     )
             outcome = "proposed" if turn.proposal is not None else "answered"
-            message, proposal = await asyncio.to_thread(
-                finish, turn, text=reply.text, outcome="done"
+            # Shielded: its thread commits even if the client leaves meanwhile.
+            storing = asyncio.ensure_future(
+                asyncio.to_thread(finish, turn, text=reply.text, outcome="done")
             )
+            message, proposal = await asyncio.shield(storing)
             await self.put(event("message", {"message": message}))
             if proposal is not None:
                 await self.put(proposal_event(proposal))
         except asyncio.CancelledError:
-            outcome = "cancelled"
-            try:
-                await asyncio.to_thread(finish, turn, error=None, outcome="cancelled")
-            except Exception:
-                pass
+            if storing is not None:
+                # The client left while the reply was being stored: once it commits,
+                # the turn is finished and is not finished a second time.
+                try:
+                    await storing
+                except Exception:
+                    storing = None
+            if storing is None:
+                outcome = "cancelled"
+                try:
+                    await asyncio.to_thread(finish, turn, error=None, outcome="cancelled")
+                except Exception:
+                    pass
             raise
         except Exception as failure:
             error = failure.code if isinstance(failure, TurnFailed) else "assistant_failed"

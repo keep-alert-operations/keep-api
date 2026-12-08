@@ -13,6 +13,8 @@ from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 import json
 import logging
+import threading
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -22,7 +24,13 @@ import pytest
 
 from keep.assistant import blocks, operations, routes, runtime, tools, turn, views
 from keep.assistant.operations.alerts import AssignArgs
-from keep.assistant.providers import ModelUnavailable, build_client
+from keep.assistant.providers import (
+    AnthropicClient,
+    ModelUnavailable,
+    OpenAIClient,
+    ToolCall,
+    build_client,
+)
 from keep.config import ASSISTANT_PROVIDERS, AssistantEndpoint, Settings
 from keep.observability.metrics import REGISTRY
 from keep.shared.errors import AppError
@@ -49,9 +57,19 @@ class MemoryStore:
 
     def __init__(self):
         self.messages, self.proposals, self.turn_states = [], [], []
+        self.bodies = {}  # the user message's body by id, as finish leaves it
 
     def now(self, conn):
         return NOW
+
+    def message(self, conn, tenant, chat_id, message_id):
+        if str(message_id) in self.bodies:
+            body = self.bodies[str(message_id)]
+            return {"id": message_id, "role": "user", "created_at": NOW, "body": body}
+        return next((m for m in self.messages if str(m["id"]) == str(message_id)), None)
+
+    def proposal(self, conn, tenant, principal, proposal_id, *, lock=False):
+        return next(p for p in self.proposals if str(p["id"]) == str(proposal_id))
 
     def chat(self, conn, tenant, principal, chat_id, *, lock=False):
         return {"id": chat_id, "title": "Chat"}
@@ -84,6 +102,7 @@ class MemoryStore:
 
     def update_body(self, conn, tenant, chat_id, message_id, body):
         self.turn_states.append(dict(body["turn"]))
+        self.bodies[str(message_id)] = json.loads(json.dumps(body, default=str))
 
     def touch(self, conn, tenant, chat_id, title=None):
         pass
@@ -589,6 +608,93 @@ def test_client_leaving_cancels_the_turn(memory, scripted):
     assert [name for name, _ in events] == ["turn"]
     assert memory.turn_states[-1]["state"] == "cancelled"
     assert not assistant.is_running(ME)
+
+
+def test_client_leaving_while_the_reply_is_stored_finishes_the_turn_once(memory, scripted):
+    """Requirements: REV-79; assistant 4 and 5 (the turn ends with the request; a
+    retried message replays the stored turn)."""
+    storing, left = threading.Event(), threading.Event()
+
+    class Leaving(FakeRequest):
+        async def is_disconnected(self):
+            if storing.is_set():
+                left.set()
+            return left.is_set()
+
+    insert = memory.insert_proposal
+
+    def slow_insert(*args, **kwargs):
+        # The reply's unit is still committing when the client goes away.
+        storing.set()
+        left.wait(5)
+        time.sleep(0.3)  # the cancellation reaches the turn before the unit returns
+        return insert(*args, **kwargs)
+
+    memory.insert_proposal = slow_insert
+    events, _, assistant = run("openai", list(CONVERSATION), request=Leaving())
+    assert "message" not in [name for name, _ in events]
+    assert not assistant.is_running(ME)
+    # The reply and its proposal are stored once, and the turn is finished once.
+    assert [m["role"] for m in memory.messages] == ["assistant"]
+    assert len(memory.proposals) == 1
+    assert [state["state"] for state in memory.turn_states] == ["done"]
+    (user_id,) = memory.bodies
+    stored = {"data": {"message_id": user_id}}
+    replayed = parse(turn.replay_events(None, "tenant", ME, "chat", stored))
+    assert [name for name, _ in replayed] == [
+        "turn",
+        "step",
+        "step",
+        "step",
+        "step",
+        "message",
+        "proposal",
+        "done",
+    ]
+    assert dict(replayed)["message"]["message"]["id"] == str(memory.messages[0]["id"])
+    assert dict(replayed)["proposal"]["proposal"]["id"] == str(memory.proposals[0]["id"])
+
+
+def test_history_starts_with_a_user_message_and_keeps_tool_calls_with_their_results(
+    monkeypatch,
+):
+    """Requirements: REV-79; assistant 4 (the model sees the chat's last 20 messages)
+    and 11 (both providers)."""
+    rows = []
+    for index in range(11):
+        rows.append({"id": uuid4(), "role": "user", "body": {"text": f"question {index}"}})
+        rows.append({"id": uuid4(), "role": "assistant", "body": {"model_text": f"answer {index}"}})
+    rows.append({"id": uuid4(), "role": "user", "body": {"text": "new question"}})
+    monkeypatch.setattr(
+        turn,
+        "store",
+        SimpleNamespace(
+            messages=lambda conn, tenant, chat_id, *, last=None: rows[-last:],
+            proposals=lambda conn, tenant, chat_id: [],
+            now=lambda conn: NOW,
+        ),
+    )
+    history = turn._history(None, "tenant", "chat")
+    # The last 20 stored messages begin with "answer 1"; its question is gone.
+    assert history[0] == {"role": "user", "text": "question 2"}
+    assert history[-1] == {"role": "user", "text": "new question"} and len(history) == 19
+    call = ToolCall("toolu_1", "search_alerts", {"cel": "true"})
+    messages = history + [
+        {"role": "assistant", "text": "", "tool_calls": [call]},
+        {"role": "tool", "id": call.id, "name": call.name, "content": "{}"},
+    ]
+    wire = AnthropicClient.wire_messages(messages)
+    assert wire[0]["role"] == "user"
+    assert all(a["role"] != b["role"] for a, b in zip(wire, wire[1:]))
+    for previous, message in zip(wire, wire[1:]):
+        used = {block["id"] for block in previous["content"] if block["type"] == "tool_use"}
+        for block in message["content"]:
+            if block["type"] == "tool_result":
+                assert block["tool_use_id"] in used
+    assert [m["role"] for m in OpenAIClient.wire_messages("system", messages)[:2]] == [
+        "system",
+        "user",
+    ]
 
 
 def test_admission_limits_turns_per_user_and_per_process():

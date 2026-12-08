@@ -1152,6 +1152,28 @@ def place(panels, panel_id, patch):
     return result
 
 
+def restored(panels, spots):
+    """Undo of a resize: the panels it moved back at their earlier places, the others
+    where they are. None when that no longer fits (the board changed since)."""
+    result = [
+        {**panel, "x": spots[panel["id"]]["x"], "y": spots[panel["id"]]["y"]}
+        if panel["id"] in spots
+        else panel
+        for panel in panels
+    ]
+    if any(
+        panel["x"] < 0
+        or panel["y"] < 0
+        or panel["x"] + panel["w"] > GRID_COLUMNS
+        or panel["y"] + panel["h"] > GRID_ROWS
+        for panel in result
+    ):
+        return None
+    if any(overlaps(a, b) for index, a in enumerate(result) for b in result[index + 1 :]):
+        return None
+    return result
+
+
 def threshold_text(thresholds):
     """'Amber from 5, red from 10' or 'None'."""
     items = sorted(thresholds or (), key=lambda item: int(item["lower_bound"]))
@@ -1554,13 +1576,17 @@ class DashboardEditPanel(DashboardOperation):
                 raise AppError("invalid_definition", "An alert table panel has no thresholds.", 422)
             changed["thresholds"] = canonical_thresholds(target["thresholds"])
         w, h = target.get("w") or panel["w"], target.get("h") or panel["h"]
-        layout = panels
-        if (w, h) != (panel["w"], panel["h"]):
-            layout = place(
-                panels, panel["id"], {"x": min(panel["x"], GRID_COLUMNS - w), "w": w, "h": h}
-            )
-            if layout is None:
-                raise AppError("no_room", "There is no room to make the panel that size.", 409)
+        # An Undo carries the places its resize changed and puts them back if it can.
+        spots = target.get("layout") or {}
+        sized = [{**p, "w": w, "h": h} if p["id"] == panel["id"] else p for p in panels]
+        layout = restored(sized, spots) if spots else None
+        if layout is None:
+            layout = panels
+            if (w, h) != (panel["w"], panel["h"]):
+                x = spots.get(panel["id"], panel)["x"]
+                layout = place(panels, panel["id"], {"x": min(x, GRID_COLUMNS - w), "w": w, "h": h})
+                if layout is None:
+                    raise AppError("no_room", "There is no room to make the panel that size.", 409)
         placed = {p["id"]: p for p in layout}
         changed.update({key: placed[panel["id"]][key] for key in ("x", "y", "w", "h")})
         result, moved = [], []
@@ -1643,6 +1669,9 @@ class DashboardEditPanel(DashboardOperation):
             before["h"] = panel["h"]
         if (changed["w"], changed["h"]) == (panel["w"], panel["h"]):
             unchanged.append("size")
+        if layout is not panels:
+            # Undo restores these places too, not only the old size.
+            before["layout"] = {p["id"]: {"x": p["x"], "y": p["y"]} for p in [panel, *moved]}
         if moved:
             fields.append(row("Moves", "text", new=moved_text(moved, names)))
         return Draft(

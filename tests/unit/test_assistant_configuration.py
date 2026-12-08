@@ -387,6 +387,30 @@ def test_resizing_pushes_collisions_down_then_compacts_like_the_editor():
     assert [p["y"] for p in cfg.compact([panel(0, 5), panel(0, 9)])] == [0, 2]
 
 
+def test_undo_of_a_resize_puts_back_the_places_it_changed(monkeypatch):
+    """Requirements: REV-79; assistant 7 (edits restore the previous values);
+    dashboards 4."""
+    from keep.serialization import wire
+
+    preset = ids()[0]
+    left, side, edge = (panel(x, 0, preset_id=preset, thresholds=[]) for x in (0, 6, 9))
+    board = {"id": ids()[0], "name": "Edge layout", "revision": 1, "panels": [left, side, edge]}
+    original = [dict(p) for p in board["panels"]]
+    monkeypatch.setattr(cfg, "_dashboard", lambda conn, ctx, dashboard_id: board)
+    monkeypatch.setattr(cfg, "preset_names", lambda conn, ctx, panels, extra=(): {preset: "P"})
+    edit = op("dashboard.edit_panel")
+    draft = edit.preview(None, None, {"dashboard_id": board["id"], "panel_id": edge["id"], "w": 5})
+    widened = {p["id"]: p for p in draft.payload["panels"]}
+    # Growing at the right edge moves it left and pushes its neighbour down.
+    assert (widened[edge["id"]]["x"], widened[edge["id"]]["w"]) == (7, 5)
+    assert (widened[side["id"]]["x"], widened[side["id"]]["y"]) == (6, 2)
+    board["panels"] = draft.payload["panels"]
+    # As stored: the proposal document goes through wire().
+    inverse = edit.inverse({"target": draft.target, "before": wire(draft.before)})
+    back = edit.preview(None, None, inverse["args"])
+    assert back.payload["panels"] == original
+
+
 def test_layout_row_marks_new_changed_and_same_panels():
     """Requirements: REV-79; assistant 5 (layout row)."""
     preset = ids()[0]
