@@ -409,8 +409,13 @@ class Runner:
                 actor=turn.actor, role=turn.role, tenant=turn.tenant, screen=turn.screen
             )
             messages = list(turn.history)
+            # The answer is the last text the model wrote in this turn: a model can
+            # write it next to a tool call and then end with an empty reply.
+            answer = ""
             while True:
                 reply = await self.model(system, messages, specs, deadline)
+                if reply.text.strip():
+                    answer = reply.text
                 if not reply.tool_calls:
                     break
                 messages.append(
@@ -424,10 +429,13 @@ class Runner:
                     messages.append(
                         {"role": "tool", "id": call.id, "name": call.name, "content": content}
                     )
+            if not answer:
+                # No text in the whole turn is a malformed answer (assistant 10).
+                raise TurnFailed("assistant_model_unavailable")
             outcome = "proposed" if turn.proposal is not None else "answered"
             # Shielded: its thread commits even if the client leaves meanwhile.
             storing = asyncio.ensure_future(
-                asyncio.to_thread(finish, turn, text=reply.text, outcome="done")
+                asyncio.to_thread(finish, turn, text=answer, outcome="done")
             )
             message, proposal = await asyncio.shield(storing)
             await self.put(event("message", {"message": message}))

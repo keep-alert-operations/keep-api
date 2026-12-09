@@ -567,6 +567,49 @@ def test_model_down_ends_the_stream_with_model_unavailable(memory, scripted, pro
     assert memory.messages == []  # the user message stays; no reply is stored
 
 
+@pytest.mark.parametrize("provider", sorted(ASSISTANT_PROVIDERS))
+def test_empty_last_reply_keeps_the_answer_written_next_to_a_tool_call(memory, scripted, provider):
+    """Requirements: REV-79; assistant 4 and 10 (A14).
+
+    A model can write its answer next to a display tool call and then end the turn
+    with an empty reply (Claude Haiku 5.5 does); the answer is that text.
+    """
+    events, fake, _ = run(
+        provider,
+        [
+            calls(("search_alerts", {"cel": "true"})),
+            calls(("show_alerts", {"alert_ids": ALERTS}), text="4 alerts are firing."),
+            text(""),
+        ],
+    )
+    assert [name for name, _ in events] == ["turn", "step", "step", "message", "done"]
+    ((role, body, _),) = memory.stored()["messages"]
+    assert role == "assistant"
+    assert body["model_text"] == "4 alerts are firing."
+    assert memory.turn_states[-1]["state"] == "done"
+    assert memory.turn_states[-1]["error"] is None
+    assert len(fake.requests) == 3
+
+
+@pytest.mark.parametrize(
+    "script",
+    [[text("")], [calls(("search_alerts", {"cel": "true"})), text("")]],
+    ids=["empty first reply", "empty reply after a tool call"],
+)
+@pytest.mark.parametrize("provider", sorted(ASSISTANT_PROVIDERS))
+def test_turn_without_any_model_text_ends_with_model_unavailable(
+    memory, scripted, provider, script
+):
+    """Requirements: REV-79; assistant 4 and 10 (A14): a turn in which the model writes
+    no text at all is a malformed answer."""
+    events, _, _ = run(provider, script)
+    names = [name for name, _ in events]
+    assert names[0] == "turn" and names[-2:] == ["error", "done"]
+    assert dict(events)["error"]["code"] == "assistant_model_unavailable"
+    assert memory.turn_states[-1]["state"] == "failed"
+    assert memory.turn_states[-1]["error"] == "assistant_model_unavailable"
+
+
 def test_slow_model_call_is_cut_at_its_limit(memory, scripted, monkeypatch):
     """Requirements: REV-79; assistant 4 (60 s per model call; scaled down)."""
     monkeypatch.setattr(turn, "MODEL_CALL_SECONDS", 0.3)
