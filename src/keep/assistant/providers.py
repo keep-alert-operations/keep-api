@@ -109,13 +109,14 @@ def _arguments(raw):
 
 
 def _checked(text, calls):
+    # An empty reply is returned as it is: a model can write its answer next to a
+    # tool call and end the turn with nothing more to say. The turn decides whether
+    # it wrote any text at all (keep.assistant.turn).
     if not isinstance(text, str):
         raise ModelUnavailable("malformed_reply")
     for call in calls:
         if not isinstance(call.id, str) or not call.id or not isinstance(call.name, str):
             raise ModelUnavailable("malformed_tool_call")
-    if not text.strip() and not calls:
-        raise ModelUnavailable("empty_reply")
     return Reply(text, tuple(calls))
 
 
