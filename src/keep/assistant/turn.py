@@ -32,7 +32,7 @@ from keep.request_budget import request_budget
 from keep.shared.errors import AppError
 from keep.shared.transactions import command_result, save_result
 
-from keep.assistant import blocks, prompt, store, views
+from keep.assistant import blocks, prompt, selection, store, views
 from keep.assistant.providers import MODEL_CALL_SECONDS, ModelUnavailable
 from keep.assistant.runtime import MODEL_SECONDS, TOOL_CALLS, TURNS, running
 from keep.assistant.tools import ToolRefused, available, error_text, registry_names, result_text
@@ -83,7 +83,11 @@ def scope(tenant, actor):
 
 
 def fingerprint(chat_id, body):
-    return {"target": chat_id, **body.model_dump()}
+    payload = {"target": chat_id, **body.model_dump()}
+    if not payload["context"]["selected_alert_ids"]:
+        # As before REV-80, so a retry that crosses its deployment still replays.
+        del payload["context"]["selected_alert_ids"]
+    return payload
 
 
 @dataclass
@@ -334,16 +338,23 @@ class Runner:
             return error_text(call.name, "This tool doesn't exist or isn't available to this user.")
         if tool.kind == "propose" and turn.proposal is not None:
             return error_text(call.name, "A change was already prepared in this message.")
+        arguments = call.arguments
+        if tool.kind == "propose" and selection.asked(arguments):
+            selected = selection.of(turn.screen)
+            if not selected:
+                return error_text(call.name, selection.NOTHING_SELECTED)
+            arguments = selection.fill(arguments, selected)
         try:
-            args = tool.Args.model_validate(call.arguments)
+            args = tool.Args.model_validate(arguments)
         except ValidationError as error:
             paths = sorted({".".join(map(str, e["loc"])) or "arguments" for e in error.errors()})
             return error_text(call.name, "Invalid arguments: " + ", ".join(paths))
         step = None
         if tool.label:
             step = {"id": f"step-{len(turn.steps) + 1}", "state": "running", "label": tool.label}
-            if tool.detail:
-                step["detail"], step["detail_kind"] = tool.detail(args)
+            detail = tool.detail(args) if tool.detail else None
+            if detail:
+                step["detail"], step["detail_kind"] = detail
             await self.step(step)
         left = deadline - monotonic()
         try:

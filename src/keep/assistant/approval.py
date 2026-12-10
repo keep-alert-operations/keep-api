@@ -10,6 +10,10 @@ continues from the stored results (``approving`` never expires).
 
 Pressing Undo is the user's approval of the inverse change: it is stored already
 ``approving``, and the panel runs it with approve at once.
+
+The answer also holds the current revisions of the alerts selected in the list (REV-80),
+so the list's next bulk command doesn't conflict with the change just made. They are read
+for every answer, also a replayed one, and never stored.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ from keep.shared.errors import AppError
 from keep.shared.transactions import command_result, save_result
 from keep.shared.via import via_context
 
-from keep.assistant import blocks, store, views
+from keep.assistant import blocks, selection, store, views
 from keep.assistant.operations import (
     Context,
     ProposalRefused,
@@ -87,6 +91,21 @@ def final_state(items):
     return ("partial" if applied else "not_applied"), applied
 
 
+def with_revisions(conn, tenant, body, answer):
+    """The approve answer plus current alert revisions (assistant 5).
+
+    They cover the selected alerts and the alerts on the card: the user may tick one of
+    those while the change runs, or before the list rereads.
+    """
+    targets = [item["target"] for item in answer["data"]["items"]]
+    on_card = [t["id"] for t in targets if t["type"] == "alert" and t.get("id")]
+    alert_ids = list(dict.fromkeys([*(body.selected_alert_ids or ()), *on_card]))
+    if not alert_ids:
+        return answer
+    current = selection.revisions(conn, tenant, alert_ids)
+    return {**answer, "meta": {**answer["meta"], "alert_revisions": current}}
+
+
 def approve(request, tenant, proposal_id, body):
     started = monotonic()
     db = request.app.state.db
@@ -99,7 +118,7 @@ def approve(request, tenant, proposal_id, body):
         key = scope(tenant, actor, "approve")
         stored, fingerprint = command_result(conn, key, body.command_id, payload)
         if stored is not None:
-            return stored
+            return with_revisions(conn, tenant, body, stored)
         row = store.proposal(conn, tenant, actor["id"], proposal_id, lock=True)
         state = views.state_of(row, store.now(conn))
         document = row["items"]
@@ -124,7 +143,7 @@ def approve(request, tenant, proposal_id, body):
         actor, _, _ = authorize(conn, request, tenant, mutation=True)
         stored, fingerprint = command_result(conn, key, body.command_id, payload)
         if stored is not None:
-            return stored
+            return with_revisions(conn, tenant, body, stored)
         row = store.proposal(conn, tenant, actor["id"], proposal_id, lock=True)
         items = row["items"]["items"]
         outcome, applied = final_state(items)
@@ -137,6 +156,9 @@ def approve(request, tenant, proposal_id, body):
             fingerprint,
             {"data": views.proposal(row, store.now(conn)), "meta": {}},
         )
+        # Read after the items committed: links and an incident that resolved with its
+        # last alert also advance revisions of alerts the change doesn't name.
+        result = with_revisions(conn, tenant, body, result)
     log_event(
         log,
         "assistant_approval",
