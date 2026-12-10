@@ -610,6 +610,26 @@ def test_turn_without_any_model_text_ends_with_model_unavailable(
     assert memory.turn_states[-1]["error"] == "assistant_model_unavailable"
 
 
+@pytest.mark.parametrize("provider", sorted(ASSISTANT_PROVIDERS))
+def test_malformed_last_reply_is_not_an_empty_one(memory, scripted, provider):
+    """Requirements: REV-79; assistant 4 and 10 (A14).
+
+    Only a well-formed empty reply keeps the text written before it. A body that is
+    not the API's shape ends the turn with the model unavailable.
+    """
+    events, _, _ = run(
+        provider,
+        [
+            calls(("show_alerts", {"alert_ids": ALERTS}), text="Let me look."),
+            malformed(),
+        ],
+    )
+    assert [name for name, _ in events][-2:] == ["error", "done"]
+    assert dict(events)["error"]["code"] == "assistant_model_unavailable"
+    assert memory.turn_states[-1]["error"] == "assistant_model_unavailable"
+    assert memory.messages == []
+
+
 def test_slow_model_call_is_cut_at_its_limit(memory, scripted, monkeypatch):
     """Requirements: REV-79; assistant 4 (60 s per model call; scaled down)."""
     monkeypatch.setattr(turn, "MODEL_CALL_SECONDS", 0.3)
