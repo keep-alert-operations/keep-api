@@ -185,11 +185,11 @@ class AlertOperation(Operation):
         when = ago((_now(conn) - latest["recorded_at"]).total_seconds())
         who = latest["name"] if latest["actor_id"] is not None else None
         if who and str(latest["actor_id"]) == str(alert.get("assignee_id")):
-            reason = f"{who} took it {when} before you approved."
+            reason = f"{who} took it {when} before you {ctx.decision}."
         elif who:
-            reason = f"{who} changed it {when} before you approved."
+            reason = f"{who} changed it {when} before you {ctx.decision}."
         else:
-            reason = f"The alert changed {when} before you approved."
+            reason = f"The alert changed {when} before you {ctx.decision}."
         return reason, now
 
     @staticmethod
@@ -243,6 +243,9 @@ class Assign(AlertOperation):
             "args": {"alert_id": item["target"]["id"], "assignee_id": previous},
         }
 
+    def left(self, item):
+        return {"assignee_id": item["payload"]["value"]}
+
 
 @register
 class Unassign(AlertOperation):
@@ -278,6 +281,9 @@ class Unassign(AlertOperation):
                 "assignee_id": item["before"]["assignee_id"],
             },
         }
+
+    def left(self, item):
+        return {"assignee_id": item["payload"]["value"]}
 
 
 @register
@@ -418,6 +424,9 @@ class Dismiss(AlertOperation):
     def inverse(self, item):
         return {"kind": "alert.end_dismissal", "args": {"alert_id": item["target"]["id"]}}
 
+    def left(self, item):
+        return {"until": item["payload"]["value"]["until"]}
+
 
 @register
 class EndDismissal(AlertOperation):
@@ -449,6 +458,7 @@ class EndDismissal(AlertOperation):
             ],
             expected_revision=str(alert["revision"]),
             payload={"kind": "set_dismissal", "value": None},
+            before={"until": _wire_instant(alert["dismissed_until"])},
         )
 
     def unchanged_note(self, count):

@@ -25,6 +25,7 @@ can't count, the card has no such row; the proposal itself is unaffected.
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -154,8 +155,8 @@ def latest_change(conn, ctx, query, params, noun):
     when = ago((_now(conn) - latest["recorded_at"]).total_seconds())
     who = "You" if ctx.is_you(latest["actor_id"]) else latest["actor_label"]
     if not who:
-        return f"The {noun} changed {when} before you approved."
-    return f"{who} changed it {when} before you approved."
+        return f"The {noun} changed {when} before you {ctx.decision}."
+    return f"{who} changed it {when} before you {ctx.decision}."
 
 
 # Field labels as the alert list and preset editor show them (keep-frontend
@@ -669,6 +670,15 @@ class MaintenanceEdit(MaintenanceOperation):
         return {
             "kind": "maintenance.edit",
             "args": {"window_id": item["target"]["id"], **item["before"]},
+        }
+
+    def left(self, item):
+        # Times as ``window_before`` writes them, whole seconds included.
+        return {
+            key: datetime.fromisoformat(value).isoformat(timespec="seconds")
+            if key in ("start_local", "end_local")
+            else value
+            for key, value in item["payload"].items()
         }
 
 
@@ -1693,6 +1703,20 @@ class DashboardEditPanel(DashboardOperation):
         return {
             "kind": "dashboard.edit_panel",
             "args": {"dashboard_id": item["target"]["id"], **item["before"]},
+        }
+
+    def left(self, item):
+        # The panel's own values, as ``before`` writes them; other panels don't matter.
+        panel = next(p for p in item["payload"]["panels"] if p["id"] == item["before"]["panel_id"])
+        return {
+            "title": panel["title"] or "",
+            "preset_id": str(panel["preset_id"]),
+            "thresholds": [
+                {"lower_bound": int(bound["lower_bound"]), "color": bound["color"]}
+                for bound in panel.get("thresholds") or ()
+            ],
+            "w": panel["w"],
+            "h": panel["h"],
         }
 
 

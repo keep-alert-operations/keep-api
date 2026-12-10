@@ -244,6 +244,24 @@ def test_inverses_restore_the_previous_values():
     }
 
 
+def test_undo_compares_what_a_change_left_with_what_is_there_now():
+    """Requirements: REV-79; assistant 7 (a later change is not replaced)."""
+    for kind, left, later in (
+        ("incident.assign", {"assignee_id": OTHER}, {"assignee_id": None}),
+        ("incident.resolve", {"status": "resolved"}, {"status": "investigating"}),
+        ("incident.edit", {"title": "New", "description": ""}, {"title": "Newer"}),
+        ("incident.note_edit", {"note_id": ALERT, "text": "New"}, {"text": "Newer"}),
+    ):
+        applied = item(kind, left)
+        assert not operations.changed_since(applied, {"before": dict(left)}), kind
+        assert operations.changed_since(applied, {"before": {**left, **later}}), kind
+    for kind in ("alert.assign", "alert.unassign"):
+        owner = OTHER if kind == "alert.assign" else None
+        applied = item(kind, {"kind": "set_assignee", "value": owner})
+        assert not operations.changed_since(applied, {"before": {"assignee_id": owner}})
+        assert operations.changed_since(applied, {"before": {"assignee_id": SECOND}})
+
+
 def test_creates_notes_added_and_tickets_have_no_undo():
     """Requirements: REV-79; assistant 7."""
     for kind in ("incident.create", "incident.note_add", "incident.ticket"):
@@ -373,4 +391,8 @@ def test_conflict_reason_names_who_and_when():
     assert (
         ops.conflict_reason(system, None, 5)
         == "The incident changed 5 seconds before you approved."
+    )
+    assert (
+        ops.conflict_reason(latest, omer, 20, "pressed Undo")
+        == "Omer Katz took it 20 seconds before you pressed Undo."
     )

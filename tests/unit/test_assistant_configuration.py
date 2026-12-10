@@ -333,6 +333,40 @@ def test_edits_restore_the_previous_values_and_creates_have_no_undo():
         assert op(kind).inverse(item(kind, one)) is None
 
 
+def test_undo_compares_what_an_edit_left_with_what_is_there_now():
+    """Requirements: REV-79; assistant 7 (a later change is not replaced)."""
+
+    def changed(kind, payload, now, before=None):
+        applied = {"kind": kind, "payload": payload, "before": before or {}}
+        return operations.changed_since(applied, {"before": now})
+
+    operations.load()
+    # Presets and rules restore the whole definition, so any field counts.
+    preset = {"name": "P", "cel": "true", "columns": ["severity"], "noisy": True}
+    assert not changed("preset.edit", preset, dict(preset))
+    assert changed("preset.edit", preset, {**preset, "columns": ["severity", "message"]})
+    rule = {"name": "R", "window_minutes": 10, "conditions": [{"id": "1", "cel": "true"}]}
+    assert not changed("rule.edit", rule, dict(rule))
+    assert changed("rule.edit", rule, {**rule, "window_minutes": 20})
+    # A window compares only what the edit set; seconds may be left out of its times.
+    window = {"kind": "schedule", "end_local": "2026-12-10T18:00"}
+    there = {"end_local": "2026-12-10T18:00:00", "timezone": "Europe/London"}
+    assert not changed("maintenance.edit", window, there)
+    assert changed("maintenance.edit", window, {**there, "end_local": "2026-12-10T19:00:00"})
+    # A dashboard compares the edited panel; other panels may have changed.
+    one = panel(0, 0, w=5, title=None, preset_id=ids()[0])
+    one["thresholds"] = [{"lower_bound": "5", "color": "red"}]
+    other = panel(6, 0, title="Other", preset_id=ids()[0])
+    payload, before = {"name": "D", "panels": [other, one]}, {"panel_id": one["id"]}
+    now = {"panel_id": one["id"], "title": "", "w": 5}
+    now["thresholds"] = [{"lower_bound": 5, "color": "red"}]
+    assert not changed("dashboard.edit_panel", payload, now, before)
+    assert changed("dashboard.edit_panel", payload, {**now, "title": "Renamed"}, before)
+    assert changed("dashboard.edit_panel", payload, {**now, "thresholds": []}, before)
+    # Turning on and off has two states: the preview leaves out what is already back.
+    assert not changed("rule.enable", {}, {})
+
+
 # Dashboards ---------------------------------------------------------------------
 
 

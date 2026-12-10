@@ -7,6 +7,9 @@ history records ``via: "assistant"``. Each item's result is stored as it finishe
 A 4xx from the command becomes a ``not_applied`` result with a readable reason; a
 5xx ends the request with the proposal still ``approving``, and a retried approve
 continues from the stored results (``approving`` never expires).
+
+Pressing Undo is the user's approval of the inverse change: it is stored already
+``approving``, and the panel runs it with approve at once.
 """
 
 from __future__ import annotations
@@ -56,6 +59,8 @@ def run_item(request, ctx, item):
     """Run one approved item; its result. 5xx errors propagate (the approval stops)."""
     operation = load()[item["kind"]]
     try:
+        if item.get("changed_since"):
+            raise AppError("revision_conflict", "It changed after the assistant's change.", 409)
         operation.execute(request, ctx, item)
     except AppError as error:
         if error.status >= 500:
@@ -104,6 +109,8 @@ def approve(request, tenant, proposal_id, body):
         elif state != "approving":
             raise not_pending()
         ctx = _context(conn, request, tenant, actor, role)
+        if document.get("direct"):
+            ctx.decision = "pressed Undo"
     with via_context(proposal_id):
         for item in document["items"]:
             if item.get("result"):
@@ -168,11 +175,12 @@ def cancel(request, tenant, proposal_id, body):
 PREPARED_AGAIN = (
     "I prepared this change again with the current values. Nothing changes until you approve it."
 )
-UNDO = "Here is the undo. Nothing changes until you approve it."
+UNDO = "Here is the undo."
 
 
 def _new_proposal(request, tenant, proposal_id, body, operation, build, text):
-    """A new assistant message holding a new pending proposal: {message, proposal}."""
+    """A new assistant message holding a new proposal: {message, proposal}. It waits for
+    approval, except an Undo, which the user approved by pressing it."""
     with request.app.state.db.transaction() as conn:
         actor, _, role = authorize(conn, request, tenant, mutation=True)
         key = scope(tenant, actor, operation)
@@ -205,6 +213,8 @@ def _new_proposal(request, tenant, proposal_id, body, operation, build, text):
         created = store.insert_proposal(
             conn, tenant, row["chat_id"], message["id"], actor["id"], document["title"], document
         )
+        if document.get("direct"):
+            created = store.update_proposal(conn, tenant, created["id"], state="approving")
         store.touch(conn, tenant, row["chat_id"])
         result = {
             "message": views.message(message),
