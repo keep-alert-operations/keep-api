@@ -17,7 +17,7 @@ an instruction.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 import json
 from typing import Annotated, Callable, Literal
 
@@ -28,7 +28,7 @@ from keep.access import ROLE_RANK
 from keep.cel import CELUnavailableError, CELValidationError
 from keep.shared.errors import AppError
 
-from keep.assistant import blocks
+from keep.assistant import blocks, selection
 from keep.assistant.operations import (
     Context,
     ProposalRefused,
@@ -41,6 +41,9 @@ from keep.assistant.operations import (
 MAX_ROWS = 20
 MAX_RESULT_BYTES = 24 * 1024
 SHORT = 300
+# A selected alert's row is short, so that 100 of them fit in a turn's tool calls.
+ROW_NAME, ROW_TEXT, ROW_NOTE = 80, 40, 200
+ACTIVITY_ALERTS, ACTIVITY_ENTRIES = 30, 3
 
 CelContext = Literal["feed", "rule", "correlation"]
 
@@ -66,7 +69,7 @@ class Tool:
     run: Callable
     label: str | None = None  # step label; display tools show no step
     minimum: str = "view"
-    detail: Callable | None = None  # args -> (text, kind) for the step
+    detail: Callable | None = None  # args -> (text, kind) for the step, or None
 
     def spec(self):
         schema = self.Args.model_json_schema()
@@ -154,6 +157,19 @@ class CountArgs(ToolArgs):
 class AlertArgs(ToolArgs):
     alert_id: str
     _id = field_validator("alert_id")(uuid_text)
+
+
+class SelectedArgs(ToolArgs):
+    offset: Annotated[int, Field(ge=0, lt=selection.MAX_SELECTED)] = Field(
+        default=0, description="Where to continue: next_offset of the previous result."
+    )
+    activity: bool = Field(
+        default=False,
+        description=(
+            f"Also each alert's latest {ACTIVITY_ENTRIES} notes and {ACTIVITY_ENTRIES} history "
+            f"entries, for the first {ACTIVITY_ALERTS} selected alerts."
+        ),
+    )
 
 
 class IncidentArgs(ToolArgs):
@@ -375,6 +391,117 @@ def get_alert(turn, args):
         refs=[("alert", args.alert_id)]
         + ([("incident", alert["active_incident_id"])] if alert.get("active_incident_id") else []),
     )
+
+
+def _second(value):
+    """A time as UTC text to the second."""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if value else None
+
+
+def _filled(row):
+    return {key: value for key, value in row.items() if value not in (None, "")}
+
+
+def _selected_row(alert):
+    return _filled(
+        {
+            "id": str(alert["id"]),
+            "name": short(alert.get("name") or alert["message"], ROW_NAME),
+            "severity": alert["severity"],
+            "display_status": alert["display_status"],
+            "owner": short(alert.get("assignee_display_name"), ROW_TEXT),
+            "operator": short(alert.get("operator_display_name"), ROW_TEXT),
+            "application": short(alert.get("application"), ROW_TEXT),
+            "component": short(alert.get("component"), ROW_TEXT),
+            "object": short(alert.get("object"), ROW_TEXT),
+            "node_name": short(alert.get("node_name"), ROW_TEXT),
+            "site": short(alert.get("site"), ROW_TEXT),
+            "timestamp": _second(alert["timestamp"]),
+        }
+    )
+
+
+def _selected_activity(turn, alert_id):
+    notes = _alert_collection(turn, alert_id, "notes", ACTIVITY_ENTRIES)
+    history = _alert_collection(turn, alert_id, "history", ACTIVITY_ENTRIES)
+    return {
+        "notes": [
+            _filled(
+                {
+                    "text": short(note.get("text"), ROW_NOTE),
+                    "by": short(note.get("actor_display_name"), ROW_TEXT),
+                    "at": _second(note.get("created_at")),
+                }
+            )
+            for note in notes
+        ],
+        "history": [
+            _filled(
+                {
+                    "kind": entry.get("kind"),
+                    "by": short(entry.get("actor_display_name"), ROW_TEXT),
+                    "at": _second(entry.get("recorded_at")),
+                    "via": "assistant" if _via(entry.get("evidence")) else None,
+                }
+            )
+            for entry in history
+        ],
+    }
+
+
+def read_selected_alerts(turn, args):
+    """One page of the message's selected alerts (REV-80), as many as fit in a result."""
+    from keep.access import authorize
+    from keep.alerts.state import with_current_assignee
+    from keep.shared.display_names import enrich_alerts
+
+    selected = selection.of(turn.screen)
+    if not selected:
+        raise ToolRefused(selection.NOTHING_SELECTED)
+    head = {"selected": len(selected)}
+    wanted = selected
+    if args.activity:
+        wanted = selected[:ACTIVITY_ALERTS]
+        if left_out := len(selected) - len(wanted):
+            head["left_out"] = left_out
+            head["note"] = (
+                f"Notes and history cover the first {len(wanted)} selected alerts; "
+                f"{left_out} were left out. Tell the user."
+            )
+    if args.offset >= len(wanted):
+        raise ToolRefused(
+            f"{len(selected)} alerts are selected and this reads {len(wanted)} of them; "
+            f"there is nothing at offset {args.offset}."
+        )
+    with turn.request.app.state.db.transaction() as conn:
+        authorize(conn, turn.request, turn.tenant_id)
+        found = [
+            dict(with_current_assignee(conn, row))
+            for row in selection.rows(conn, turn.tenant_id, wanted[args.offset :])
+        ]
+        alerts = {str(alert["id"]): alert for alert in enrich_alerts(conn, turn.tenant_id, found)}
+    empty = {**head, "alerts": [], "next_offset": selection.MAX_SELECTED}
+    room = MAX_RESULT_BYTES - len(result_text("read_selected_alerts", empty).encode())
+    rows, refs = [], []
+    for position, alert_id in enumerate(wanted[args.offset :], args.offset):
+        if alert_id not in alerts:
+            continue  # retired since the message was sent
+        row = _selected_row(alerts[alert_id])
+        if args.activity:
+            try:
+                row |= _selected_activity(turn, alert_id)
+            except AppError as error:
+                if error.status >= 500:
+                    raise
+                continue
+        room -= len(_json(row).encode()) + 1
+        if room < 0 and rows:
+            return Outcome({**head, "alerts": rows, "next_offset": position}, refs=refs)
+        rows.append(row)
+        refs.append(("alert", alert_id))
+    return Outcome({**head, "alerts": rows}, refs=refs)
 
 
 def list_incidents(turn, args):
@@ -818,6 +945,10 @@ def _cel_detail(args):
     return (args.cel, "cel")
 
 
+def _activity_detail(args):
+    return ("with their notes and history", "text") if args.activity else None
+
+
 def _registry():
     read = [
         Tool(
@@ -845,6 +976,16 @@ def _registry():
             AlertArgs,
             get_alert,
             "Reading the alert",
+        ),
+        Tool(
+            "read_selected_alerts",
+            "read",
+            "The alerts the user selected in the list, a short row each; a row without an owner "
+            "is unassigned. A result with next_offset continues there.",
+            SelectedArgs,
+            read_selected_alerts,
+            "Reading the selected alerts",
+            detail=_activity_detail,
         ),
         Tool(
             "list_incidents",
@@ -1068,9 +1209,17 @@ def registry_names():
     return sorted(set(TOOLS) | set(proposable()))
 
 
+def _json(value):
+    """Compact JSON with non-ASCII text as written: an escaped Hebrew letter takes six
+    bytes instead of two. A lone surrogate (it can come back from the model's own
+    arguments) can't be encoded, so it becomes "?"."""
+    text = json.dumps(value, default=str, separators=(",", ":"), ensure_ascii=False)
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def result_text(name, data):
     """Tool output for the model, marked as data and bounded."""
-    text = json.dumps({"tool": name, "data": data}, default=str, separators=(",", ":"))
+    text = _json({"tool": name, "data": data})
     if len(text.encode()) > MAX_RESULT_BYTES:
         text = json.dumps(
             {"tool": name, "data": None, "note": "The result was too large; narrow the request."}

@@ -40,7 +40,7 @@ from keep.assistant.operations import (
     uuid_text,
     word_diff,
 )
-from keep.assistant.operations.alerts import _edit_text, _note, target_of as alert_target
+from keep.assistant.operations.alerts import ALERT_IDS, _edit_text, _note, target_of as alert_target
 
 SEVERITIES = ("critical", "high", "medium", "low")
 Severity = Literal["critical", "high", "medium", "low"]
@@ -105,7 +105,11 @@ class CreateArgs(ToolArgs):
         ),
     )
     alert_ids: Annotated[list[str], Field(max_length=100)] = Field(
-        default_factory=list, description="Up to 100 alerts to link, IDs a tool returned."
+        default_factory=list,
+        description=(
+            "Up to 100 alerts to link: IDs a tool returned, "
+            'or ["selected"] for all the alerts the user selected.'
+        ),
     )
     _title = field_validator("title")(_valid_title)
     _alerts = field_validator("alert_ids")(_ids)
@@ -143,7 +147,7 @@ class AssignArgs(Incidents):
 
 class LinkArgs(Replies):
     incident_id: str = Field(description="The incident the alerts join.")
-    alert_ids: AlertIds = Field(description="IDs of alerts a tool returned in this chat.")
+    alert_ids: AlertIds = Field(description=ALERT_IDS)
     _incident = field_validator("incident_id")(uuid_text)
     _alerts = field_validator("alert_ids")(_ids)
 
@@ -151,7 +155,7 @@ class LinkArgs(Replies):
 class MoveArgs(ToolArgs):
     source_id: str = Field(description="The incident the alerts are in now.")
     destination_id: str = Field(description="The incident they move to.")
-    alert_ids: AlertIds = Field(description="IDs of alerts a tool returned in this chat.")
+    alert_ids: AlertIds = Field(description=ALERT_IDS)
     _incidents = field_validator("source_id", "destination_id")(uuid_text)
     _alerts = field_validator("alert_ids")(_ids)
 

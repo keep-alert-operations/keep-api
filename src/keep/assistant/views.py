@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from keep.serialization import wire
 
+from keep.assistant import selection
 from keep.assistant.operations import can_undo, public_item
 
 FINAL = ("applied", "partial", "not_applied", "cancelled", "expired")
@@ -35,6 +36,9 @@ def message(row):
         view["text"] = body.get("text", "")
         if body.get("context_label"):
             view["context_label"] = body["context_label"]
+        selected = selection.of(body.get("screen") or {})
+        if selected:
+            view["selected_alerts"] = len(selected)
     else:
         view["steps"] = body.get("steps", [])
         view["blocks"] = body.get("blocks", [])

@@ -398,6 +398,7 @@ ALLOWED = {
     "search_alerts",
     "count_alerts",
     "get_alert",
+    "read_selected_alerts",
     "list_incidents",
     "get_incident",
     "incident_report",

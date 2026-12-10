@@ -35,6 +35,10 @@ from keep.assistant.operations import (
 )
 
 AlertIds = Annotated[list[str], Field(min_length=1, max_length=100)]
+ALERT_IDS = (
+    "IDs of alerts a tool returned in this chat, "
+    'or ["selected"] for all the alerts the user selected.'
+)
 NoteText = Annotated[str, Field(min_length=1, max_length=10000)]
 
 
@@ -54,7 +58,7 @@ def _note(value):
 
 
 class Alerts(ToolArgs):
-    alert_ids: AlertIds = Field(description="IDs of alerts a tool returned in this chat.")
+    alert_ids: AlertIds = Field(description=ALERT_IDS)
     _ids = field_validator("alert_ids")(_ids)
 
 

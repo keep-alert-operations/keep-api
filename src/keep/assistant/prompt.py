@@ -12,6 +12,8 @@ import json
 
 from keep.shared.errors import AppError
 
+from keep.assistant import selection
+
 SECTION_LABELS = {
     "alerts": "Alerts",
     "incidents": "Incidents",
@@ -108,6 +110,9 @@ def read_screen(conn, tenant, context):
         }
         if section == "alerts" and label == SECTION_LABELS["alerts"]:
             label = "Alerts feed"
+    selected = selection.revisions(conn, tenant, context.get("selected_alert_ids"))
+    if selected:
+        screen["selected_alert_ids"] = list(selected)
     return label, screen
 
 
@@ -122,6 +127,34 @@ def cel_fields():
             text += ": " + ", ".join(item.values)
         parts.append(text + ")")
     return profile.profile, "; ".join(parts)
+
+
+def selection_rules(count, can_change):
+    """What "them" means (REV-80). The model hears the number, never the IDs."""
+    if not count:
+        return [
+            '- No alerts are selected. "Them", "these" or "the selected alerts" can then only '
+            "mean alerts already named in this chat. If there are none, don't search or guess: "
+            "ask which alerts, and say the user can select them in the list or describe them."
+        ]
+    alerts = "1 alert" if count == 1 else f"{count} alerts"
+    rules = [
+        f'- The user selected {alerts} in the list. "It", "them", "these", or a request that '
+        "names no alerts, means the selected alerts, whatever was discussed before. Words such "
+        'as "the critical ones" mean part of the selection. If the user describes other alerts '
+        '(for example "find the critical alerts nobody owns"), use the description and search, '
+        "and don't limit the search to the selection.",
+        "- To answer a question about the selected alerts, or to pick some of them, call "
+        "read_selected_alerts. Set activity to true when the question is about earlier work, "
+        "notes or history.",
+    ]
+    if can_change:
+        rules.append(
+            '- To change all selected alerts, pass alert_ids ["selected"] to the propose_* tool '
+            "without reading them first: Keep puts in their IDs. To change some of them, pass "
+            "the IDs read_selected_alerts returned."
+        )
+    return rules
 
 
 def system_prompt(*, actor, role, tenant, screen, now=None):
@@ -152,6 +185,8 @@ def system_prompt(*, actor, role, tenant, screen, now=None):
             "- This user can view only, so you have no tools to prepare changes. If they ask "
             "for a change, say it needs edit access and that a tenant admin can grant it."
         )
+    selected = len(selection.of(screen))
+    lines += selection_rules(selected, can_change)
     lines += [
         "- You can't delete anything (alerts, incidents, notes, presets, dashboards, panels, "
         "windows, rules, chats), manage operators or API keys, change permissions, tenant "
@@ -182,9 +217,12 @@ def system_prompt(*, actor, role, tenant, screen, now=None):
             "component) and the v1 severities error, major and warning; clear is only a "
             "first-seen value."
         )
+    shown = {key: value for key, value in screen.items() if key != "selected_alert_ids"}
+    if selected:
+        shown["selected_alerts"] = selected
     lines += [
         "",
         "What the user is looking at (data): "
-        + json.dumps(screen, separators=(",", ":"), default=str),
+        + json.dumps(shown, separators=(",", ":"), default=str),
     ]
     return "\n".join(lines)

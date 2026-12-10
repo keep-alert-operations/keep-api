@@ -21,6 +21,7 @@ from keep.shared.errors import AppError
 from keep.shared.transactions import command_result, save_result
 
 from keep.assistant import approval, store, turn, views
+from keep.assistant.selection import SelectedAlertIds
 from keep.live import BoundedStream
 
 router = APIRouter(prefix="/api/tenants/{tenant_id}/assistant", tags=["assistant"])
@@ -68,6 +69,7 @@ class ScreenContext(StrictModel):
     rule_id: str | None = None
     window_id: str | None = None
     feed: Feed | None = None
+    selected_alert_ids: SelectedAlertIds | None = None
     _ids = field_validator(
         "alert_id", "incident_id", "preset_id", "dashboard_id", "rule_id", "window_id"
     )(_uuid)
@@ -93,6 +95,8 @@ class Edit(StrictModel):
 
 class ApproveBody(CommandBody):
     edits: Annotated[list[Edit], Field(max_length=100)] | None = None
+    # Answered with their current revisions; not part of the command (assistant 5).
+    selected_alert_ids: SelectedAlertIds | None = None
 
 
 def enabled(request):
