@@ -385,15 +385,15 @@ def _activity_latest(conn, ctx, incident_ids):
     ).fetchone()
 
 
-def conflict_reason(latest, owner, seconds):
+def conflict_reason(latest, owner, seconds, decision="approved"):
     """Who changed the incident and when, for a revision conflict (assistant 6)."""
     when = ago(seconds)
     who = latest["name"] if latest["actor_id"] is not None else None
     if who and owner is not None and str(latest["actor_id"]) == str(owner):
-        return f"{who} took it {when} before you approved."
+        return f"{who} took it {when} before you {decision}."
     if who:
-        return f"{who} changed it {when} before you approved."
-    return f"The incident changed {when} before you approved."
+        return f"{who} changed it {when} before you {decision}."
+    return f"The incident changed {when} before you {decision}."
 
 
 class IncidentOperation(Operation):
@@ -424,7 +424,7 @@ class IncidentOperation(Operation):
         if latest is None:
             return "The incident changed after the preview was prepared.", now
         seconds = (_now(conn) - latest["recorded_at"]).total_seconds()
-        return conflict_reason(latest, owner, seconds), now
+        return conflict_reason(latest, owner, seconds, ctx.decision), now
 
     @staticmethod
     def counted(count, one, many):

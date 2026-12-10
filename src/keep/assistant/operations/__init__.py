@@ -46,6 +46,10 @@ How to add an operation
      ``(reason, now_rows)``: who changed the target and when, and its current values.
    - ``inverse(item)``: ``{"kind", "args"}`` that undoes an applied item, using
      ``item["before"]`` (the old values the preview stored), or None (spec section 7).
+   - ``left(item)``: the values an applied item left, under the names its inverse's
+     ``before`` uses. Undo runs without a preview, so an item whose values are no
+     longer these was changed since and is not undone. The default is the payload;
+     override it when the payload names or formats them differently.
    - Optionally ``offered(request)`` (False hides the tool, for example while a
      feature is turned off), ``summary(args, ctx)``, ``actions(args)`` and
      ``edit(item, edit)``.
@@ -68,6 +72,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from keep.serialization import wire
 from keep.shared.errors import AppError
 
 MAX_ITEMS = 100
@@ -90,7 +95,14 @@ ICONS = frozenset(
     }
 )
 # Kept in the stored proposal but never returned.
-INTERNAL = ("command_id", "expected_revision", "payload", "before")
+INTERNAL = (
+    "command_id",
+    "expected_revision",
+    "payload",
+    "before",
+    "planned",
+    "changed_since",
+)
 PUBLIC_ITEM = ("index", "kind", "target", "fields", "unchanged_fields", "editable", "result")
 MODULES = (
     "keep.assistant.operations.alerts",
@@ -125,6 +137,8 @@ class Context:
     actor: dict
     role: str
     tenant: dict
+    # What the user did to run the change, for conflict reasons ("before you approved").
+    decision: str = "approved"
 
     @property
     def actor_id(self):
@@ -175,6 +189,9 @@ class Operation:
 
     def inverse(self, item):
         return None
+
+    def left(self, item) -> dict:
+        return item["payload"]
 
     def summary(self, args, ctx):
         return None
@@ -245,7 +262,7 @@ def build(conn, ctx, plan, *, title, icon, summary=None, actions=None, undo_of=N
     """
     load()
     items, unchanged, refused = [], {}, {}
-    for entry in plan[:MAX_ITEMS]:
+    for position, entry in enumerate(plan[:MAX_ITEMS]):
         operation = OPERATIONS[entry["kind"]]
         try:
             draft = operation.preview(conn, ctx, entry["args"])
@@ -267,6 +284,7 @@ def build(conn, ctx, plan, *, title, icon, summary=None, actions=None, undo_of=N
             "expected_revision": draft.expected_revision,
             "payload": draft.payload,
             "before": draft.before,
+            "planned": position,
         }
         if draft.unchanged_fields:
             item["unchanged_fields"] = draft.unchanged_fields
@@ -331,12 +349,35 @@ def rebuild(conn, ctx, document):
 
 
 def undo_of(conn, ctx, proposal_id, title, document):
-    """The inverse proposal of an applied or partial one (assistant 7)."""
+    """The inverse proposal of an applied or partial one (assistant 7).
+
+    It runs without a separate approval (``direct``), so nobody previews what it would
+    replace: an item whose target no longer holds the values the change left is marked
+    ``changed_since`` and reports a conflict instead of running.
+    """
     load()
-    plan = [inverse for item in document["items"] if (inverse := inverse_of(item))]
-    if not plan:
+    undone = [(item, inverse) for item in document["items"] if (inverse := inverse_of(item))]
+    if not undone:
         raise ProposalRefused("Nothing in this change can be undone.")
-    return build(conn, ctx, plan, title=f"Undo: {title}", icon="undo", undo_of=str(proposal_id))
+    result = build(
+        conn,
+        ctx,
+        [inverse for _, inverse in undone],
+        title=f"Undo: {title}",
+        icon="undo",
+        undo_of=str(proposal_id),
+    )
+    result["direct"] = True
+    for item in result["items"]:
+        if changed_since(undone[item["planned"]][0], item):
+            item["changed_since"] = True
+    return result
+
+
+def changed_since(applied, inverse):
+    """Whether the values ``inverse`` would replace are not the ones ``applied`` left."""
+    left, found = wire(OPERATIONS[applied["kind"]].left(applied)), wire(inverse["before"])
+    return any(left[key] != found[key] for key in left.keys() & found.keys())
 
 
 def public_item(item):
