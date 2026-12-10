@@ -40,7 +40,7 @@ def _found(conn, tenant, alert_ids, columns):
 
 
 def revisions(conn, tenant, alert_ids):
-    """{alert ID: current revision} of the selected alerts ``conn``'s user can read."""
+    """{alert ID: current revision} of the tenant's alerts among ``alert_ids``."""
     found = _found(conn, tenant, alert_ids, "a.id,a.revision")
     return {str(row["id"]): str(row["revision"]) for row in found}
 

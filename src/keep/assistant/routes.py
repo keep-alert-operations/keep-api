@@ -95,7 +95,8 @@ class Edit(StrictModel):
 
 class ApproveBody(CommandBody):
     edits: Annotated[list[Edit], Field(max_length=100)] | None = None
-    # Answered with their current revisions; not part of the command (assistant 5).
+    # Answered with their current revisions, like the card's own alerts; not part of the
+    # command (assistant 5).
     selected_alert_ids: SelectedAlertIds | None = None
 
 

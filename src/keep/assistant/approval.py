@@ -92,10 +92,17 @@ def final_state(items):
 
 
 def with_revisions(conn, tenant, body, answer):
-    """The approve answer plus the selected alerts' current revisions (assistant 5)."""
-    if not body.selected_alert_ids:
+    """The approve answer plus current alert revisions (assistant 5).
+
+    They cover the selected alerts and the alerts on the card: the user may tick one of
+    those while the change runs, or before the list rereads.
+    """
+    targets = [item["target"] for item in answer["data"]["items"]]
+    on_card = [t["id"] for t in targets if t["type"] == "alert" and t.get("id")]
+    alert_ids = list(dict.fromkeys([*(body.selected_alert_ids or ()), *on_card]))
+    if not alert_ids:
         return answer
-    current = selection.revisions(conn, tenant, body.selected_alert_ids)
+    current = selection.revisions(conn, tenant, alert_ids)
     return {**answer, "meta": {**answer["meta"], "alert_revisions": current}}
 
 

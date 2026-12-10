@@ -501,15 +501,17 @@ def test_revisions_are_read_for_one_tenant_in_the_order_sent():
 
 
 def test_a_replayed_approval_carries_current_revisions_outside_the_receipt(monkeypatch):
-    """Requirements: REV-80; assistant 5 (A10)."""
-    receipt = {"data": {"id": "p", "state": "applied"}, "meta": {}}
+    """Requirements: REV-80; assistant 5 (A10): the card's own alerts are included, so a
+    row ticked while the change ran, or before the list rereads, is current too."""
+    items = [{"target": {"type": "alert", "id": SELECTED[1]}}, {"target": {"type": "incident"}}]
+    receipt = {"data": {"id": "p", "state": "applied", "items": items}, "meta": {}}
     payloads = []
 
     def command_result(conn, key, command_id, payload):
         payloads.append(payload)
         return receipt, b""
 
-    conn = Found({SELECTED[0]: 9})
+    conn = Found({SELECTED[0]: 9, SELECTED[1]: 4})
     request = SimpleNamespace(
         app=SimpleNamespace(
             state=SimpleNamespace(db=SimpleNamespace(transaction=lambda: nullcontext(conn)))
@@ -520,12 +522,15 @@ def test_a_replayed_approval_carries_current_revisions_outside_the_receipt(monke
     command = str(uuid4())
     plain = routes.ApproveBody(command_id=command)
     chosen = routes.ApproveBody(command_id=command, selected_alert_ids=SELECTED)
-    assert routes.approval.approve(request, "tenant", "p", plain) == receipt
+    answer = routes.approval.approve(request, "tenant", "p", plain)
+    assert answer == {"data": receipt["data"], "meta": {"alert_revisions": {SELECTED[1]: "4"}}}
     answer = routes.approval.approve(request, "tenant", "p", chosen)
     assert answer["data"] == receipt["data"]
-    assert answer["meta"] == {"alert_revisions": {SELECTED[0]: "9"}}
+    assert answer["meta"] == {"alert_revisions": {SELECTED[0]: "9", SELECTED[1]: "4"}}
     assert receipt["meta"] == {}
     assert payloads == [{"target": "p", "edits": []}] * 2
+    items.pop(0)
+    assert routes.approval.approve(request, "tenant", "p", plain) == receipt
 
 
 def test_read_screen_keeps_only_the_readable_selection():
