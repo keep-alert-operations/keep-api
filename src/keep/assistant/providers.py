@@ -290,8 +290,12 @@ class AnthropicClient(_Client):
             timeout=timeout,
             **options,
         )
+        # The SDK doesn't check the body: without a content list it isn't a message, while
+        # an empty list is a model with nothing more to say.
+        if not isinstance(answer.content, list):
+            raise ModelUnavailable("malformed_reply")
         texts, calls = [], []
-        for block in answer.content or ():
+        for block in answer.content:
             if block.type == "text":
                 texts.append(block.text)
             elif block.type == "tool_use":
