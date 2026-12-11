@@ -74,4 +74,6 @@ def proposal(row, now):
     for key in ("summary", "footnote", "actions", "undo_of"):
         if document.get(key):
             view[key] = document[key]
+    if document.get("cancelled_by_message"):
+        view["cancelled_by_message"] = True  # a later user message cancelled it (REV-81)
     return view
