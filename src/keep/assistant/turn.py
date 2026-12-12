@@ -47,8 +47,12 @@ DB_SECONDS = 10
 EVENT_LIMIT = 60 * 1024
 # A turn still marked running after this long was cut off (the process ended).
 STALE_SECONDS = TURN_SECONDS + 30
-# How the model sees a proposal a later user message cancelled (REV-81; prompt rules).
+# How the model sees a proposal Keep cancelled (REV-81; prompt rules), by reason.
 CANCELLED_BY_MESSAGE = "cancelled when the user wrote again"
+CANCELLED_LABELS = {
+    "message": CANCELLED_BY_MESSAGE,
+    "newer_change": "replaced by a newer change",
+}
 ERRORS = {
     "assistant_model_unavailable": "The assistant can't reach its model right now.",
     "assistant_timeout": "The assistant took too long to answer.",
@@ -69,11 +73,18 @@ def event(name, data):
     return f"event: {name}\ndata: {json.dumps(data, separators=(',', ':'), default=str)}\n\n"
 
 
-def proposal_event(view):
-    text = event("proposal", {"proposal": view})
-    if len(text.encode()) > EVENT_LIMIT:
-        return event("proposal", {"proposal_id": view["id"], "truncated": True})
-    return text
+def proposal_event(view, replaced=()):
+    """The turn's proposal and the IDs of the waiting proposals it replaced (REV-81).
+    Over the frame bound the client reads the chat; the IDs still go along when they fit,
+    so an answer that arrives later can't show a replaced card as waiting again."""
+    ids = {"cancelled_proposal_ids": list(replaced)} if replaced else {}
+    text = event("proposal", {"proposal": view, **ids})
+    if len(text.encode()) <= EVENT_LIMIT:
+        return text
+    text = event("proposal", {"proposal_id": view["id"], "truncated": True, **ids})
+    if len(text.encode()) <= EVENT_LIMIT:
+        return text
+    return event("proposal", {"proposal_id": view["id"], "truncated": True})
 
 
 def turn_event(user):
@@ -164,7 +175,8 @@ def replay_events(conn, tenant, principal, chat_id, stored):
         events.append(event("message", {"message": views.message(reply)}))
     if state.get("proposal_id"):
         row = store.proposal(conn, tenant, principal, state["proposal_id"])
-        events.append(proposal_event(views.proposal(row, now)))
+        replaced = state.get("replaced_proposal_ids") or ()
+        events.append(proposal_event(views.proposal(row, now), replaced))
     code = state.get("error") or ("assistant_failed" if state.get("state") == "running" else None)
     if code:
         events.append(error_event(code))
@@ -208,8 +220,9 @@ def _history(conn, tenant, chat_id):
         proposal = proposals.get(str(row["id"]))
         if proposal is not None:
             state = views.state_of(proposal, now)
-            if proposal["items"].get("cancelled_by_message"):
-                state = CANCELLED_BY_MESSAGE
+            reason = views.cancelled_by(proposal["items"])
+            if reason:
+                state = CANCELLED_LABELS[reason]
             text += f"\n\n[Prepared change: {proposal['title']} ({state})]"
         if text.strip():
             result.append({"role": "assistant", "text": text.strip()})
@@ -240,7 +253,9 @@ def begin(request, tenant, chat_id, body):
         now = store.now(conn)
         # Writing again cancels the chat's waiting changes, in this transaction, so
         # only the card this message leads to can be approved (REV-81, assistant 6).
-        cancelled = [str(row["id"]) for row in store.cancel_waiting(conn, tenant, chat_id)]
+        cancelled = [
+            str(row["id"]) for row in store.cancel_waiting(conn, tenant, chat_id, "message")
+        ]
         state = {"state": "running", "started_at": now.isoformat()}
         if cancelled:
             state["cancelled_proposal_ids"] = cancelled
@@ -284,11 +299,13 @@ def fitted(steps, content):
 
 
 def finish(turn, *, text=None, error=None, outcome):
-    """Store the reply and the turn's result; (message view, proposal view)."""
+    """Store the reply and the turn's result; (message view, proposal view, IDs of the
+    waiting proposals the new one replaced)."""
     with request_budget(DB_SECONDS), turn.request.app.state.db.transaction() as conn:
         actor, _, _ = authorize(conn, turn.request, turn.tenant_id)
         store.chat(conn, turn.tenant_id, actor["id"], turn.chat_id, lock=True)
         reply = proposal = None
+        replaced = []
         if text is not None or turn.steps:
             content = blocks.text_blocks(text, turn.known) if text else []
             reply = store.insert_message(
@@ -305,6 +322,21 @@ def finish(turn, *, text=None, error=None, outcome):
                 turn.command_id,
             )
         if reply is not None and turn.proposal is not None and error is None:
+            # The user wrote again while this turn ran (another tab, another process):
+            # that message already cancelled the waiting cards, so this one is born
+            # cancelled too (REV-81).
+            later = store.later_user_message(
+                conn, turn.tenant_id, turn.chat_id, turn.user_message.get("seq")
+            )
+            if not later:
+                # One waiting card per chat: this card replaces any that waits, such as
+                # one Prepare again stored while the turn ran (REV-81).
+                replaced = [
+                    str(row["id"])
+                    for row in store.cancel_waiting(
+                        conn, turn.tenant_id, turn.chat_id, "newer_change"
+                    )
+                ]
             proposal = store.insert_proposal(
                 conn,
                 turn.tenant_id,
@@ -314,14 +346,9 @@ def finish(turn, *, text=None, error=None, outcome):
                 turn.proposal["title"],
                 turn.proposal,
             )
-            # The user wrote again while this turn ran (another tab, another process):
-            # that message already cancelled the waiting cards, so this one is born
-            # cancelled too (REV-81).
-            if store.later_user_message(
-                conn, turn.tenant_id, turn.chat_id, turn.user_message.get("seq")
-            ):
+            if later:
                 (proposal,) = store.cancel_waiting(
-                    conn, turn.tenant_id, turn.chat_id, proposal_id=proposal["id"]
+                    conn, turn.tenant_id, turn.chat_id, "message", proposal_id=proposal["id"]
                 )
         body = dict(turn.user_message["body"])
         body["turn"] = {
@@ -331,12 +358,16 @@ def finish(turn, *, text=None, error=None, outcome):
             "assistant_message_id": str(reply["id"]) if reply else None,
             "proposal_id": str(proposal["id"]) if proposal else None,
         }
+        if replaced:
+            # Kept with the turn, so a retried message replays them (proposal event).
+            body["turn"]["replaced_proposal_ids"] = replaced
         store.update_body(conn, turn.tenant_id, turn.chat_id, turn.user_message["id"], body)
         store.touch(conn, turn.tenant_id, turn.chat_id)
         now = store.now(conn)
         return (
             views.message(reply) if reply else None,
             views.proposal(proposal, now) if proposal else None,
+            replaced,
         )
 
 
@@ -478,10 +509,10 @@ class Runner:
             storing = asyncio.ensure_future(
                 asyncio.to_thread(finish, turn, text=answer, outcome="done")
             )
-            message, proposal = await asyncio.shield(storing)
+            message, proposal, replaced = await asyncio.shield(storing)
             await self.put(event("message", {"message": message}))
             if proposal is not None:
-                await self.put(proposal_event(proposal))
+                await self.put(proposal_event(proposal, replaced))
         except asyncio.CancelledError:
             if storing is not None:
                 # The client left while the reply was being stored: once it commits,
@@ -501,7 +532,7 @@ class Runner:
             error = failure.code if isinstance(failure, TurnFailed) else "assistant_failed"
             outcome = "failed"
             try:
-                message, _ = await asyncio.to_thread(finish, turn, error=error, outcome="failed")
+                message, _, _ = await asyncio.to_thread(finish, turn, error=error, outcome="failed")
                 if message is not None:
                     await self.put(event("message", {"message": message}))
             except Exception:

@@ -154,20 +154,24 @@ def insert_proposal(conn, tenant, chat_id, message_id, principal, title, documen
     ).fetchone()
 
 
-def cancel_waiting(conn, tenant, chat_id, *, proposal_id=None):
-    """Cancel the chat's waiting proposals (or one of them) because the user wrote again
-    (REV-81, assistant 6); the cancelled rows. The caller holds the chat row lock.
+def cancel_waiting(conn, tenant, chat_id, reason, *, proposal_id=None):
+    """Cancel the chat's waiting proposals (or one of them); the cancelled rows, oldest
+    first. ``reason`` is ``message`` (the user wrote again) or ``newer_change`` (a newer
+    waiting proposal replaces them), REV-81, assistant 6. The caller holds the chat row
+    lock.
 
     Only ``pending`` proposals before their expiry: an approval or an Undo under way
     (``approving``) runs on, and an expired one stays expired. Under READ COMMITTED an
     approve that moved a row to ``approving`` first is re-checked here and left alone.
     """
+    if reason not in ("message", "newer_change"):
+        raise ValueError(f"unknown cancel reason {reason!r}")
     sql = """UPDATE assistant_proposals SET state='cancelled',
           decided_at=clock_timestamp(),
-          items=items||jsonb_build_object('cancelled_by_message',true)
+          items=items||jsonb_build_object('cancelled_by',%s::text)
         WHERE tenant_id=%s AND chat_id=%s AND state='pending'
         AND expires_at>clock_timestamp()"""
-    params = [tenant, chat_id]
+    params = [reason, tenant, chat_id]
     if proposal_id is not None:
         sql += " AND id=%s"
         params.append(proposal_id)

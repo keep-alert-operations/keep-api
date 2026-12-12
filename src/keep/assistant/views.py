@@ -74,6 +74,17 @@ def proposal(row, now):
     for key in ("summary", "footnote", "actions", "undo_of"):
         if document.get(key):
             view[key] = document[key]
-    if document.get("cancelled_by_message"):
-        view["cancelled_by_message"] = True  # a later user message cancelled it (REV-81)
+    reason = cancelled_by(document)
+    if reason:
+        view["cancelled_by"] = reason
     return view
+
+
+def cancelled_by(document):
+    """Why Keep cancelled a proposal (REV-81): ``message`` (the user wrote again),
+    ``newer_change`` (a newer waiting proposal replaced it), or None (its Cancel button,
+    or not cancelled). The first REV-81 build stored ``cancelled_by_message: true``."""
+    reason = document.get("cancelled_by")
+    if reason in ("message", "newer_change"):
+        return reason
+    return "message" if document.get("cancelled_by_message") else None
