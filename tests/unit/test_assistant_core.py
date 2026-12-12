@@ -59,6 +59,7 @@ class MemoryStore:
     def __init__(self):
         self.messages, self.proposals, self.turn_states = [], [], []
         self.bodies = {}  # the user message's body by id, as finish leaves it
+        self.wrote_again = False  # whether a later user message exists (REV-81)
 
     def now(self, conn):
         return NOW
@@ -100,6 +101,18 @@ class MemoryStore:
         }
         self.proposals.append(row)
         return row
+
+    def later_user_message(self, conn, tenant, chat_id, seq):
+        return self.wrote_again
+
+    def cancel_waiting(self, conn, tenant, chat_id, reason, *, proposal_id=None):
+        cancelled = []
+        for row in self.proposals:
+            if row["state"] == "pending" and proposal_id in (None, row["id"]):
+                row.update(state="cancelled", decided_at=NOW)
+                row["items"]["cancelled_by"] = reason
+                cancelled.append(row)
+        return cancelled
 
     def update_body(self, conn, tenant, chat_id, message_id, body):
         self.turn_states.append(dict(body["turn"]))
@@ -381,6 +394,23 @@ def test_oversized_proposal_event_is_truncated():
     large = {"id": "p1", "items": [{"text": "x" * 70000}]}
     data = json.loads(turn.proposal_event(large).split("data: ")[1])
     assert data == {"proposal_id": "p1", "truncated": True}
+
+
+def test_proposal_event_names_the_cards_it_replaced_in_both_forms():
+    """Requirements: REV-81; assistant 5 (`proposal` event `cancelled_proposal_ids`) and 6
+    (one waiting card per chat)."""
+    replaced = [str(uuid4())]
+    small = {"id": "p1", "items": []}
+    data = json.loads(turn.proposal_event(small, replaced).split("data: ")[1])
+    assert data == {"proposal": small, "cancelled_proposal_ids": replaced}
+    large = {"id": "p1", "items": [{"text": "x" * 70000}]}
+    data = json.loads(turn.proposal_event(large, replaced).split("data: ")[1])
+    assert data == {"proposal_id": "p1", "truncated": True, "cancelled_proposal_ids": replaced}
+    # IDs that don't fit even the short form: the client rereads the chat anyway.
+    many = [str(uuid4()) for _ in range(2000)]
+    text = turn.proposal_event(large, many)
+    assert len(text.encode()) <= turn.EVENT_LIMIT
+    assert json.loads(text.split("data: ")[1]) == {"proposal_id": "p1", "truncated": True}
 
 
 def test_large_display_blocks_are_trimmed_to_fit_the_stream(memory):
@@ -1191,6 +1221,180 @@ def test_pending_proposal_past_expiry_reads_expired_and_approving_never_expires(
         "can_undo",
     }
     assert set(view["items"][0]) == {"index", "kind", "target", "fields"}  # internals hidden
+
+
+def test_turn_event_names_the_cancelled_proposals_by_id_and_replays_them(memory):
+    """Requirements: REV-81; assistant 5 (`turn` event) and 6 (a new message cancels the
+    waiting change)."""
+    cancelled = [str(uuid4()) for _ in range(2)]
+    user = {
+        "id": uuid4(),
+        "role": "user",
+        "created_at": NOW,
+        "body": {
+            "text": "make it 20 minutes",
+            "turn": {"state": "done", "cancelled_proposal_ids": cancelled},
+        },
+    }
+    name, data = parse([turn.turn_event(user)])[0]
+    assert name == "turn" and data["cancelled_proposal_ids"] == cancelled
+    assert set(data) == {"user_message", "cancelled_proposal_ids"}  # IDs, not the cards
+    plain = {**user, "body": {"text": "hello", "turn": {"state": "done"}}}
+    assert set(parse([turn.turn_event(plain)])[0][1]) == {"user_message"}
+    # A retried message replays the same turn event from the stored message.
+    memory.bodies[str(user["id"])] = user["body"]
+    replayed = parse(
+        turn.replay_events(None, "tenant", ME, "chat", {"data": {"message_id": str(user["id"])}})
+    )
+    assert replayed[0] == (name, data)
+    # IDs that would take the event past the stream's frame bound: the client rereads.
+    many = {**user, "body": {"text": "\U0001f600" * 4000, "turn": {"state": "done"}}}
+    many["body"]["turn"]["cancelled_proposal_ids"] = [str(uuid4()) for _ in range(600)]
+    text = turn.turn_event(many)
+    assert len(text.encode()) <= turn.EVENT_LIMIT
+    data = parse([text])[0][1]
+    assert data["cancelled_proposals_truncated"] is True
+    assert "cancelled_proposal_ids" not in data
+
+
+def test_card_of_a_turn_that_ends_after_a_later_message_is_born_cancelled(memory, scripted):
+    """Requirements: REV-81; assistant 6 (two tabs never leave two cards waiting)."""
+    memory.wrote_again = True
+    events, _, _ = run("openai", list(CONVERSATION))
+    proposal = dict(events)["proposal"]["proposal"]
+    assert proposal["state"] == "cancelled" and proposal["cancelled_by"] == "message"
+    assert memory.proposals[0]["state"] == "cancelled"
+    memory.__init__()
+    events, _, _ = run("openai", list(CONVERSATION))
+    proposal = dict(events)["proposal"]["proposal"]
+    assert proposal["state"] == "pending" and "cancelled_by" not in proposal
+
+
+def test_card_of_a_turn_replaces_the_card_prepared_again_while_it_ran(memory, scripted):
+    """Requirements: REV-81; assistant 6 (one waiting card per chat): Prepare again
+    pressed during the turn stored a waiting card; the turn's card replaces it, its
+    `proposal` event names it, and the turn keeps the IDs for a replay."""
+    waiting = memory.insert_proposal(None, "t", "chat", uuid4(), ME, "Rule", proposal_document())
+    events, _, _ = run("openai", list(CONVERSATION))
+    data = dict(events)["proposal"]
+    assert data["proposal"]["state"] == "pending" and "cancelled_by" not in data["proposal"]
+    assert data["cancelled_proposal_ids"] == [str(waiting["id"])]
+    assert waiting["state"] == "cancelled" and waiting["items"]["cancelled_by"] == "newer_change"
+    assert memory.turn_states[-1]["replaced_proposal_ids"] == [str(waiting["id"])]
+    # Nothing waited: the event and the turn carry no IDs.
+    memory.__init__()
+    events, _, _ = run("openai", list(CONVERSATION))
+    assert "cancelled_proposal_ids" not in dict(events)["proposal"]
+    assert "replaced_proposal_ids" not in memory.turn_states[-1]
+
+
+def test_replayed_turn_names_the_replaced_cards_in_its_proposal_event(memory):
+    """Requirements: REV-81; assistant 5 (a retried message replays the same events)."""
+    card = memory.insert_proposal(None, "t", "chat", uuid4(), ME, "Rule", proposal_document())
+    replaced = [str(uuid4())]
+    user_id = uuid4()
+    memory.bodies[str(user_id)] = {
+        "text": "make it 20 minutes",
+        "turn": {
+            "state": "done",
+            "proposal_id": str(card["id"]),
+            "replaced_proposal_ids": replaced,
+        },
+    }
+    replayed = parse(
+        turn.replay_events(None, "tenant", ME, "chat", {"data": {"message_id": str(user_id)}})
+    )
+    proposal = dict(replayed)["proposal"]
+    assert proposal["cancelled_proposal_ids"] == replaced
+    assert proposal["proposal"]["id"] == str(card["id"])
+
+
+def test_model_sees_a_change_cancelled_by_a_new_message_apart_from_a_cancelled_one(
+    monkeypatch,
+):
+    """Requirements: REV-81; assistant 4 (history) and 6."""
+    flags = (
+        {"cancelled_by": "message"},
+        {},  # the Cancel button
+        {"cancelled_by": "newer_change"},
+        {"cancelled_by_message": True},  # stored by the first REV-81 build
+    )
+    rows = [{"id": uuid4(), "role": "user", "body": {"text": "create the rule"}}]
+    proposals = []
+    for flag in flags:
+        message_id = uuid4()
+        rows.append({"id": message_id, "role": "assistant", "body": {"model_text": "Ready."}})
+        rows.append({"id": uuid4(), "role": "user", "body": {"text": "make it 20 minutes"}})
+        document = {**proposal_document(), **flag}
+        proposals.append(
+            {
+                "id": uuid4(),
+                "message_id": message_id,
+                "state": "cancelled",
+                "title": "Create rule",
+                "items": document,
+                "expires_at": NOW + timedelta(minutes=60),
+            }
+        )
+    monkeypatch.setattr(
+        turn,
+        "store",
+        SimpleNamespace(
+            messages=lambda conn, tenant, chat_id, *, last=None: rows,
+            proposals=lambda conn, tenant, chat_id: proposals,
+            now=lambda conn: NOW,
+        ),
+    )
+    texts = [entry["text"] for entry in turn._history(None, "tenant", "chat")]
+    assert "[Prepared change: Create rule (cancelled when the user wrote again)]" in texts[1]
+    assert texts[3].endswith("[Prepared change: Create rule (cancelled)]")
+    assert texts[5].endswith("[Prepared change: Create rule (replaced by a newer change)]")
+    assert texts[7].endswith("[Prepared change: Create rule (cancelled when the user wrote again)]")
+
+
+def test_proposal_view_says_why_keep_cancelled_it():
+    """Requirements: REV-81; assistant 5 (Proposal `cancelled_by`)."""
+    row = {
+        "id": uuid4(),
+        "chat_id": uuid4(),
+        "message_id": uuid4(),
+        "state": "cancelled",
+        "title": "t",
+        "items": {**proposal_document(), "cancelled_by": "message"},
+        "created_at": NOW,
+        "expires_at": NOW + timedelta(minutes=60),
+        "decided_at": NOW,
+    }
+    view = views.proposal(row, NOW)
+    assert view["state"] == "cancelled" and view["cancelled_by"] == "message"
+    assert view["can_undo"] is False
+    row["items"] = {**proposal_document(), "cancelled_by": "newer_change"}
+    assert views.proposal(row, NOW)["cancelled_by"] == "newer_change"
+    # A card stored by the first REV-81 build reads as cancelled by a message.
+    row["items"] = {**proposal_document(), "cancelled_by_message": True}
+    view = views.proposal(row, NOW)
+    assert view["cancelled_by"] == "message" and "cancelled_by_message" not in view
+    row["items"] = proposal_document()
+    assert "cancelled_by" not in views.proposal(row, NOW)  # the Cancel button
+
+
+def test_prompt_says_a_new_message_cancels_the_waiting_change():
+    """Requirements: REV-81; assistant 6 (the model prepares it again when asked)."""
+    from keep.assistant.prompt import system_prompt
+
+    def prompt_for(role):
+        return system_prompt(
+            actor={"display_name": "Dana", "id": str(uuid4())},
+            role=role,
+            tenant={"name": "Payments", "kind": "specific"},
+            screen={},
+        )
+
+    text = prompt_for("edit")
+    assert "Keep cancels the change that was waiting" in text
+    assert '"cancelled when the user wrote again"' in text
+    assert "prepare it again with the same values" in text
+    assert "Keep cancels the change" not in prompt_for("view")
 
 
 def test_prompt_says_which_field_is_keeps_status():

@@ -232,16 +232,26 @@ def _new_proposal(request, tenant, proposal_id, body, operation, build, text):
             },
             body.command_id,
         )
+        replaced = []
+        if not document.get("direct"):
+            # One waiting card per chat (REV-81): the new card replaces any that waits,
+            # the one it was built from included.
+            replaced = [
+                str(waiting["id"])
+                for waiting in store.cancel_waiting(conn, tenant, row["chat_id"], "newer_change")
+            ]
         created = store.insert_proposal(
             conn, tenant, row["chat_id"], message["id"], actor["id"], document["title"], document
         )
         if document.get("direct"):
             created = store.update_proposal(conn, tenant, created["id"], state="approving")
         store.touch(conn, tenant, row["chat_id"])
-        result = {
+        result: dict[str, object] = {
             "message": views.message(message),
             "proposal": views.proposal(created, store.now(conn)),
         }
+        if replaced:
+            result["cancelled_proposal_ids"] = replaced
         return save_result(conn, key, body.command_id, fingerprint, {"data": result, "meta": {}})
 
 

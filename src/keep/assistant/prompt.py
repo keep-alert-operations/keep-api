@@ -180,6 +180,14 @@ def system_prompt(*, actor, role, tenant, screen, now=None):
             "- To change something, call a propose_* tool. Keep shows the user a preview card; "
             "nothing changes until they approve it. Prepare at most one change per message."
         )
+        lines.append(
+            "- The user approves a change only with the card's button. When they send a "
+            "message instead, Keep cancels the change that was waiting, and the chat shows "
+            'it as "cancelled when the user wrote again". If they then ask for that change '
+            'as it was ("yes", "do it"), prepare it again with the same values. A change '
+            'shown only as "cancelled" was cancelled on purpose: prepare it again only when '
+            "they ask for it."
+        )
     else:
         lines.append(
             "- This user can view only, so you have no tools to prepare changes. If they ask "
