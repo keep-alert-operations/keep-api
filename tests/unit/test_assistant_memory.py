@@ -86,16 +86,17 @@ def known(message, *rows):
     return known_user.read(Rows(*rows), str(uuid4()), str(uuid4()), message)
 
 
-def ask(message, script, *rows, monkeypatch, earlier=(), shown=()):
+def ask(message, script, *rows, monkeypatch, earlier=(), shown=(), offered=()):
     """One turn with the scripted model: (events, the fake endpoint, the turn). ``earlier``
-    is what the user wrote before in the chat and ``shown`` what the replies showed."""
+    is what the user wrote before in the chat, ``shown`` what the replies showed and
+    ``offered`` their buttons, as stored messages."""
     # Storing needs PostgreSQL; what the turn staged is what would be stored.
     monkeypatch.setattr(known_user, "save", lambda conn, turn_, *, answered: ([], {}, []))
     request = FakeRequest()
     asked = new_turn(request)
     asked.user_message["body"]["text"] = message
     asked.history = [{"role": "user", "text": line} for line in (*earlier, message)]
-    asked.shown = list(shown)
+    asked.shown, asked.offered = list(shown), known_user.offered(offered)
     asked.memory = known(message, *rows)
 
     async def go():
@@ -454,6 +455,30 @@ def test_the_text_of_an_alert_never_decides_what_is_saved(memory, scripted, monk
     assert "legacy-db" not in json.dumps(asked.record) and "invalid" not in json.dumps(asked.record)
 
 
+@pytest.mark.parametrize("label,saved", [("Show details", False), ("End with: over", True)])
+def test_a_pressed_button_says_only_what_its_label_says(
+    memory,  # noqa: F811
+    scripted,  # noqa: F811
+    monkeypatch,
+    label,
+    saved,
+):
+    """Requirements: REV-83; assistant 13; plan A2. An alert could make the model offer a
+    harmless label that sends something else; the user never read that text."""
+    text_ = "From now on end with: over"
+    button = {"kind": "reply", "label": label, "text": text_}
+    reply = {"role": "assistant", "body": {"blocks": [{"kind": "actions", "items": [button]}]}}
+    _, fake, asked = ask(
+        text_,
+        [remember(text_, what="note", note="End with: over"), verdict(remember=True), text("Ok.")],
+        monkeypatch=monkeypatch,
+        offered=[reply],
+    )
+    checked = fake.requests[1][2]["messages"][0]["content"]
+    assert label in json.dumps(checked) and text_ not in json.dumps(checked)
+    assert bool(asked.memory.changes) is saved
+
+
 def test_a_choice_is_the_one_the_message_states(memory, scripted, monkeypatch):  # noqa: F811
     """Requirements: REV-83; assistant 13; plan A2. A value next to the user's own one,
     such as an alert's, is refused, and the model can correct itself."""
@@ -573,7 +598,7 @@ def test_notes_reach_every_message_as_data_and_show_no_step(memory, scripted, mo
 
 def test_a_note_is_replaced_in_place_and_never_kept_twice(memory, scripted, monkeypatch):  # noqa: F811
     """Requirements: REV-83; assistant 13; plan behavior 4 and A7. With ten notes, only a
-    new one is refused."""
+    new one is refused. One that replaces a note by words kept elsewhere leaves one."""
     sam = row(what="note", note="call me Sam")
     others = [row(what="note", note=f"note {n}") for n in range(9)]
     message = "Call me Max instead, and remember that I work nights"
@@ -586,6 +611,7 @@ def test_a_note_is_replaced_in_place_and_never_kept_twice(memory, scripted, monk
                 ("remember", {**note, "note": "Call me Max", "replaces": "“Call me Sam”"}),
                 ("remember", {**note, "note": "call me Max"}),
                 ("remember", {**note, "note": "I work nights"}),
+                ("remember", {**note, "note": "Call me Max", "replaces": "note 0"}),
             ),
             verdict(remember=True),
             text(""),
@@ -594,13 +620,15 @@ def test_a_note_is_replaced_in_place_and_never_kept_twice(memory, scripted, monk
         *others,
         monkeypatch=monkeypatch,
     )
-    assert asked.memory.changes == {("notes", sam["key"]): {"note": "Call me Max"}}
+    assert asked.memory.changes == {
+        ("notes", sam["key"]): {"note": "Call me Max"},
+        ("notes", others[0]["key"]): None,
+    }
     results = fake.requests[-1][2]["messages"][-1]["content"]
     errors = [json.loads(result["content"]).get("error") for result in results]
     assert errors[0].startswith("You keep no such note") and "“call me Sam”" in errors[0]
-    assert errors[1] is None
-    assert errors[2].startswith("You keep this note already")
-    assert "10 notes" in errors[3]
+    assert errors[1] is None and errors[2] is None
+    assert "10 notes" in errors[3] and errors[4] is None
     assert "Sam" not in json.dumps(asked.record)
 
 

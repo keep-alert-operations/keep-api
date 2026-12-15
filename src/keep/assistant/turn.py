@@ -142,6 +142,7 @@ class Turn:
     history: list
     known: set
     shown: list = field(default_factory=list)  # what earlier replies of the chat showed
+    offered: dict = field(default_factory=dict)  # the messages they offered as buttons
     steps: list = field(default_factory=list)
     blocks: list = field(default_factory=list)
     new_refs: set = field(default_factory=set)
@@ -300,6 +301,7 @@ def begin(request, tenant, chat_id, body):
             history=_history(conn, tenant, chat_id, rows),
             known=_known(conn, tenant, chat_id),
             shown=memory.shown(rows),
+            offered=memory.offered(rows),
             memory=memory.read(conn, tenant, actor["id"], body.text),
         )
 
@@ -475,7 +477,7 @@ class Runner:
             return memory.NOT_QUOTED
         if known.verdict is None:
             known.verdict = {}
-            messages = memory.check_messages(self.turn.user_message["body"]["text"])
+            messages = memory.check_messages(memory.said(self.turn))
             limit = min(deadline, monotonic() + memory.CHECK_SECONDS)
             try:
                 reply = await self.model(memory.CHECK_PROMPT, messages, [memory.VERDICT], limit)

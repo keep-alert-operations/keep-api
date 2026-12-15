@@ -77,7 +77,7 @@ NOT_STATED = (
     "Nothing was saved: the message itself doesn't state this {what}. If the user wrote it in "
     "an earlier message, save their words as a note; otherwise ask them to say it."
 )
-KNOWN_NOTE = "You keep this note already, so nothing had to be saved. Tell the user so."
+TWICE = "I keep the same note already."
 
 
 # PostgreSQL ------------------------------------------------------------------------
@@ -334,9 +334,29 @@ def _plain(text):
     return text.strip('" ')
 
 
+def offered(rows):
+    """The button label of each message that earlier replies offered to send. Whoever
+    presses one has read only its label, so that is what they said (REV-83)."""
+    return {
+        _plain(item["text"]): item["label"]
+        for row in rows
+        if row["role"] == "assistant"
+        for block in row["body"].get("blocks") or ()
+        if block["kind"] == "actions"
+        for item in block["items"]
+        if item["kind"] == "reply"
+    }
+
+
+def said(turn, text=None):
+    """What the user said with a message, the current one by default."""
+    text = turn.user_message["body"]["text"] if text is None else text
+    return turn.offered.get(_plain(text), text)
+
+
 def own_words(turn):
     """What the user wrote in this chat, as far as the turn reads back."""
-    return [entry["text"] for entry in turn.history if entry["role"] == "user"]
+    return [said(turn, entry["text"]) for entry in turn.history if entry["role"] == "user"]
 
 
 def shown(rows):
@@ -368,19 +388,21 @@ def _own(turn, args):
     own = [_plain(text) for text in own_words(turn)]
     asked = turn.memory.verdict or {}
 
-    for name in ("meaning", "detail", "note"):
+    # As whole words: the user's payments-api-v2 isn't an alert's payments-api.
+    def stands_in(text, places):
+        return bool(_plain(text)) and any(facts.occurs(_plain(text), place) for place in places)
+
+    for name in ("meaning", "detail"):
         text = getattr(args, name)
-        if text is not None and not (_plain(text) and any(_plain(text) in said for said in own)):
+        if text is not None and not stands_in(text, own):
             raise ToolRefused(NOT_COPIED.format(field=name))
+    if args.what == "note" and not any(_plain(args.note) in text for text in own):
+        raise ToolRefused(NOT_COPIED.format(field="note"))
     if args.names:
         places = (
             own + [_plain(text) for text in turn.shown] if asked.get("names_shown") is True else own
         )
-        # As whole words: the user's payments-api-v2 isn't an alert's payments-api.
-        if not all(
-            _plain(name) and any(facts.occurs(_plain(name), place) for place in places)
-            for name in args.names
-        ):
+        if not all(stands_in(name, places) for name in args.names):
             raise ToolRefused(NOT_SHOWN)
     if args.what in CHOICES:
         field = facts.FIELDS[args.what][0]
@@ -430,10 +452,16 @@ def remember(turn, args):
         )
     _own(turn, args)
     if area == "notes":
-        if _plain(value["note"]) in map(_plain, _notes(known).values()):
-            raise ToolRefused(KNOWN_NOTE)
-        if args.replaces:
-            key = _note(known, args.replaces)
+        # Said again, a note stays one note with a new date. When it takes the place of
+        # another, only one of the two is left.
+        same = next(
+            (at for at, note in _notes(known).items() if _plain(note) == _plain(value["note"])),
+            None,
+        )
+        old = _note(known, args.replaces) if args.replaces else None
+        key = same or old or key
+        if same and old and same != old:
+            known.changes[area, old] = None
     staged = {at for at, change in known.changes.items() if change is not None}
     kept = {at for at in known.items if at not in known.changes} | staged
     if (area, key) not in kept:
@@ -623,6 +651,7 @@ def _previous(row):
         "state": row["state"],
         "chat_ids": [str(chat) for chat in row["chat_ids"]],
         "last_used_at": row["last_used_at"].isoformat(),
+        "updated_at": row["updated_at"].isoformat(),
     }
 
 
@@ -661,12 +690,15 @@ def save(conn, turn, *, answered):
             if _count(conn, tenant, principal, area) >= MAX_NOTES:
                 receipts.append(_block("not_saved", text=FULL_NOTES))
                 continue
+        if area == "notes" and value is not None and _twin(conn, tenant, principal, key, value):
+            receipts.append(_block("not_saved", text=TWICE))
+            continue
         stored = _write(conn, tenant, principal, area, key, value)
         action = "forgotten" if value is None else "changed" if active else "remembered"
         if value is None:
             name, text = facts.receipt(area, key, row["value"], forgotten=True)
         else:
-            name, text = facts.receipt(area, key, value)
+            name, text = facts.receipt(area, key, value, before=row["value"] if active else None)
         block = _block(action, state="saved", name=name, text=text)
         receipts.append(block)
         undo[block["id"]] = {
@@ -676,6 +708,17 @@ def save(conn, turn, *, answered):
         }
         outcomes.append((action, area))
     return receipts, undo, outcomes
+
+
+def _twin(conn, tenant, principal, key, value):
+    """Whether another active note says the same: saved in another chat meanwhile, or
+    said again after the one with this key was forgotten."""
+    others = conn.execute(
+        "SELECT value FROM assistant_memory WHERE tenant_id=%s AND principal_id=%s"
+        " AND area='notes' AND state='active' AND key<>%s",
+        (tenant, principal, key),
+    ).fetchall()
+    return _plain(value["note"]) in [_plain(row["value"]["note"]) for row in others]
 
 
 def _count(conn, tenant, principal, area=None):
@@ -833,18 +876,25 @@ def undo(conn, tenant, principal, message_id, change_id):
     else:
         value = json.loads(previous["value"])
         area = conn.execute(
+            # The date it was said comes back too; receipts of before REV-83 don't hold it.
             """UPDATE assistant_memory SET value=%s,source=%s,state=%s,chat_ids=%s::uuid[],
-              last_used_at=%s,revision=revision+1,updated_at=clock_timestamp()
-            WHERE tenant_id=%s AND principal_id=%s AND id=%s AND revision=%s RETURNING area""",
+              last_used_at=%s,updated_at=coalesce(%s::timestamptz,clock_timestamp()),
+              revision=revision+1
+            WHERE tenant_id=%s AND principal_id=%s AND id=%s AND revision=%s
+            RETURNING area,key""",
             (
                 Jsonb(value) if value is not None else None,
                 previous["source"],
                 previous["state"],
                 previous["chat_ids"],
                 previous["last_used_at"],
+                previous.get("updated_at"),
                 *key,
             ),
         ).fetchone()
+        if area is not None and area["area"] == "notes" and value is not None:
+            if _twin(conn, tenant, principal, area["key"], value):
+                raise AppError(*CHANGED)  # said again since; rolls this back
     if area is None:
         raise AppError(*CHANGED)
     block["state"] = "undone"

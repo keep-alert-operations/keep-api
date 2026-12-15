@@ -235,9 +235,12 @@ def label(area, key, value):
     return _capital(value["detail"]), "", None
 
 
-def receipt(area, key, value, *, forgotten=False):
-    """(name, text) of a receipt: "“prod” means payments-eu", "“tonight” was …"."""
+def receipt(area, key, value, *, forgotten=False, before=None):
+    """(name, text) of a receipt: "“prod” means payments-eu", "“tonight” was …". A note
+    that took another's place names it, because nothing else of the old one is left."""
     name, text, _ = label(area, key, value)
+    if area == "notes" and before and before != value:
+        text = " instead of " + label(area, key, before)[0]
     if area == "words":
         text = (" was " if forgotten else " means ") + text.removeprefix(": ")
     return name, text
