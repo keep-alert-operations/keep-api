@@ -141,6 +141,7 @@ class Turn:
     screen: dict
     history: list
     known: set
+    shown: list = field(default_factory=list)  # what earlier replies of the chat showed
     steps: list = field(default_factory=list)
     blocks: list = field(default_factory=list)
     new_refs: set = field(default_factory=set)
@@ -218,8 +219,8 @@ def _known(conn, tenant, chat_id):
     return {tuple(ref) for row in rows for ref in (row["refs"] or ())}
 
 
-def _history(conn, tenant, chat_id):
-    rows = store.messages(conn, tenant, chat_id, last=HISTORY)
+def _history(conn, tenant, chat_id, rows=None):
+    rows = store.messages(conn, tenant, chat_id, last=HISTORY) if rows is None else rows
     proposals = {str(row["message_id"]): row for row in store.proposals(conn, tenant, chat_id)}
     now = store.now(conn)
     result = []
@@ -285,6 +286,7 @@ def begin(request, tenant, chat_id, body):
         save_result(
             conn, key, body.command_id, fp, {"data": {"message_id": str(user["id"])}, "meta": {}}
         )
+        rows = store.messages(conn, tenant, chat_id, last=HISTORY)
         return Turn(
             request=request,
             tenant_id=tenant,
@@ -295,8 +297,9 @@ def begin(request, tenant, chat_id, body):
             command_id=body.command_id,
             user_message=user,
             screen=screen,
-            history=_history(conn, tenant, chat_id),
+            history=_history(conn, tenant, chat_id, rows),
             known=_known(conn, tenant, chat_id),
+            shown=memory.shown(rows),
             memory=memory.read(conn, tenant, actor["id"], body.text),
         )
 
