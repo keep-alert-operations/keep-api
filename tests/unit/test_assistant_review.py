@@ -155,6 +155,8 @@ def chat_names():
         "7d0c1f1e-58a4-4c8e-9b0d-0f3a5a3b1c2d",
         "deadbeef0042",
         "1234567",
+        "054-123-4567",
+        "/var/log/kraken",
     ],
 )
 def test_an_entry_never_gives_a_name_away(leak):
@@ -183,6 +185,77 @@ def test_a_prefix_of_another_script_does_not_hide_a_name():
     """Requirements: REV-82; assistant 15."""
     given = names.ChatNames(users=["מה קורה ב-checkout-api עכשיו"])
     assert given.found("It looked at checkout-api only.") == ["checkout-api"]
+
+
+@pytest.mark.parametrize(
+    "leak",
+    [
+        "web-server-01",
+        "login-api",
+        "Login API",
+        "NODE-7",
+        "host-12",
+        "test-server-2",
+        "user-service",
+        "message_queue",
+        "Order Service",  # the value of a filter
+        "storage",
+        "search",
+        "High error count",  # the title of a result
+    ],
+)
+def test_a_name_made_of_ordinary_words_is_refused(leak):
+    """Requirements: REV-82; assistant 15; plan A5."""
+    asked = user(
+        0,
+        "is web-server-01 down? and login-api, node-7, host-12, test-server-2, user-service, "
+        "message_queue?",
+        turn={
+            "state": "done",
+            "tools": [
+                {
+                    "tool": "search_alerts",
+                    "arguments": {
+                        "cel": "application == 'Order Service' || object.contains('storage') "
+                        "|| node_name in ['search', 'kraken']"
+                    },
+                }
+            ],
+        },
+    )
+    answered = reply(1, "Here it is.")
+    shown = [{"id": str(uuid4()), "title": "High error count"}]
+    answered["body"]["blocks"].append({"kind": "results", "type": "alert", "items": shown})
+    given = names.of_chat([asked, answered], [], tenants=["Global"], people=["Alex Morag"])
+    assert given.found(f"Asked whether {leak} was down, it said yes.") == [leak]
+
+
+def test_ordinary_compounds_and_filter_values_are_not_names():
+    """Requirements: REV-82; assistant 15. The chat holds each of them."""
+    said = (
+        "A read-only, long-running, server-side and per-host count of the top-10 for the "
+        "last-7-days in UTC+2, with a follow-up on my services and all the nodes, by "
+        "last_received_at and node_name, for critical firing alerts in Global."
+    )
+    asked = user(
+        0,
+        said.lower(),
+        turn={
+            "state": "done",
+            "tools": [
+                {
+                    "tool": "search_alerts",
+                    "arguments": {
+                        "cel": "severity == 'critical' && status in ['firing'] "
+                        "&& operator == 'Global' && message.contains('error')"
+                    },
+                }
+            ],
+        },
+    )
+    given = names.of_chat([asked], [], tenants=["Global"], people=["Alex Morag"])
+    given.runs = set()  # six words in a row have their own test
+    assert given.found(said + " It also counted an error.") == []
 
 
 def test_a_name_the_chat_spells_in_another_script_is_refused():

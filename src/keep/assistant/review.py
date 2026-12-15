@@ -80,7 +80,9 @@ WAITS = f"""FROM assistant_chats c LEFT JOIN assistant_chat_reviews r ON r.chat_
     AND m.chat_id=c.id AND m.role='user' AND m.seq>coalesce(r.reviewed_seq,-1)
     AND m.created_at>=(SELECT first_started_at FROM assistant_review_control))
   AND NOT EXISTS(SELECT 1 FROM assistant_proposals p WHERE p.tenant_id=c.tenant_id
-    AND p.chat_id=c.id AND p.state='pending' AND p.expires_at>clock_timestamp())"""
+    AND p.chat_id=c.id AND (p.state='pending' AND p.expires_at>clock_timestamp()
+      OR p.state='approving' AND p.expires_at>clock_timestamp()-interval '{IDLE}'
+      OR p.decided_at>clock_timestamp()-interval '{IDLE}'))"""
 
 
 def take_turns(conn):

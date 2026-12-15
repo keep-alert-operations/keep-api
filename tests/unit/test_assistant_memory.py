@@ -251,6 +251,11 @@ def test_a_user_with_nothing_remembered_gets_the_same_prompt(memory, scripted, m
         ("show “PROD”, please", True),
         ("show the product alerts", False),
         ("show pre-prod_2 alerts", False),
+        ("show pre-prod alerts", False),
+        ("is prod-us up?", False),
+        ("is api.prod.internal up?", False),
+        ("what about prod?", True),
+        ("compare prod/staging - prod.", True),
     ],
 )
 def test_a_word_is_matched_as_a_whole_word(message, holds):

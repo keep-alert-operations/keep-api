@@ -5,7 +5,7 @@ refuses an entry that shares a name with the chat it came from, whatever the pro
 said. ``ChatNames`` holds what one chat may not give away, and ``found`` returns the
 pieces of a text that must go.
 
-Its limit is in the specification: a plain dictionary word that stands as a name only in
+Its limits are in the specification: a single ordinary word that stands as a name only in
 what the user or an answer wrote, or a secret made of plain words, can't be recognised.
 """
 
@@ -30,6 +30,8 @@ ALWAYS = (
     re.compile(r"\b(?=[\w.-]*[a-z])[\w-]+(?:\.[\w-]+){2,}\b", re.I),  # a host name
     re.compile(r"\b(?=[0-9a-f]*\d)[0-9a-f]{12,}\b", re.I),
     re.compile(r"\d{6,}"),
+    re.compile(r"\b\d{2,4}-\d{3}-\d{4}\b"),  # a phone number
+    re.compile(r"(?<![\w/])(?:/[\w.-]+){2,}"),  # a file path
 )
 # Numbers, times, dates and durations: never a name on their own.
 PLAIN = re.compile(
@@ -48,7 +50,7 @@ _LETTERS = re.compile(r"(?<![^\W_])[^\W\d_]{2,}(?![^\W_])")
 _TOKEN = re.compile(r"[^\s\"“”«»„()\[\]{}<>,;!?|=/\\]+")
 _WORD = re.compile(r"\d+(?:[.,:]\d+)+|[^\W_]+(?:'[^\W_]+)?")  # a time is one word
 _LATIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
-_LITERAL = re.compile(r"\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'")
+_CEL = re.compile(r"([A-Za-z_]\w*)|\"((?:[^\"\\]|\\.)*)\"|'((?:[^'\\]|\\.)*)'")
 
 # Ordinary words that make up hyphenated words, filters and titles without naming
 # anything: function words, numbers, time, and what Keep and its neighbours are about.
@@ -103,11 +105,35 @@ WORDS = frozenset(
     unresolved update updated url version warning warnings web widget window windows
     csv english excel hebrew pdf""".split()
 )
+# Ordinary words joined to one of these name something: web-server, Order Service.
+THINGS = frozenset(
+    """api app application cluster component database deployment host instance job kubernetes
+    linux network node pod process queue resource server service site stack storage store
+    system web""".split()
+)
+# Unless one of these says that they only describe: server-side, per-host, all services.
+AROUND = frozenset(
+    """a all an and any as at based by cross each every for from in into its level more multi my
+    no non not of on one only or other our out over own per post pre same self side single some
+    that the their these this those to type under up which wide with within without your""".split()
+)
+# Words that a number follows without making a name: top-10, UTC+2, december-2026.
+COUNTED = AROUND | frozenset(
+    """first last next past top utc gmt january february march april june july august september
+    october november december""".split()
+)
+# The fields whose values in a filter are names, whatever word they are.
+NAMING = {"application", "component", "key_field", "node_name", "object", "operator", "site"}
+
+
+class Sure(str):
+    """Certainly a name, whatever words it is made of: the value of a ``NAMING`` field in a
+    filter, or the title of an alert or an incident."""
 
 
 @cache
-def allowed():
-    """``WORDS`` with every word of Keep's own fields, filters and tool arguments."""
+def own():
+    """Keep's own fields, their values, its tools and their arguments."""
     from keep.cel.catalog import FIELDS
 
     from keep.assistant.tools import TOOLS
@@ -129,7 +155,13 @@ def allowed():
         found.add(tool.name)
     for name, field in FIELDS.items():
         found.update((name, *(v for v in getattr(field, "values", None) or () if v)))
-    return WORDS | {part.casefold() for name in found for part in _parts(str(name))}
+    return frozenset(str(name).casefold() for name in found)
+
+
+@cache
+def allowed():
+    """``WORDS`` with every word of Keep's own names."""
+    return WORDS | {part.casefold() for name in own() for part in _parts(name)}
 
 
 def _parts(text):
@@ -139,12 +171,21 @@ def _parts(text):
 
 def _harmless(text):
     """Whether a name is only ordinary words, numbers and the made-up people."""
-    if PLAIN.fullmatch(text.casefold()):
+    text = text.casefold()
+    if PLAIN.fullmatch(text):
         return True
-    known = allowed()
-    return all(
-        part.casefold() in known or part.casefold() in MADE_UP or part.isdigit()
-        for part in _PART.findall(text)
+    words, known = _PART.findall(text), allowed() | MADE_UP
+    return all(word in known or word.isdigit() for word in words) and not _built(text, words)
+
+
+def _built(text, words):
+    """Whether ordinary words together name something: web-server, node-7, Order Service."""
+    if len(words) < 2 or any(name in own() for name in (text, *text.split(".")) if "_" in name):
+        return False
+    if words[-1].isdigit() and not words[-2].isdigit() and words[-2] not in COUNTED:
+        return True
+    return not AROUND.intersection(words) and any(
+        word in THINGS or word.removesuffix("s") in THINGS for word in words
     )
 
 
@@ -183,8 +224,13 @@ def _words(text):
 
 
 def literals(source):
-    """The quoted values of a CEL expression."""
-    return [double or single for double, single in _LITERAL.findall(source or "")]
+    """The quoted values of a CEL expression; ``Sure`` ones stand with a ``NAMING`` field."""
+    naming = False
+    for word, double, single in _CEL.findall(source or ""):
+        if not word:
+            yield (Sure if naming else str)(double or single)
+        elif word in own():
+            naming = word in NAMING
 
 
 def strings(value, key=""):
@@ -238,7 +284,7 @@ def _reply(body):
             lines = [block["segments"]] if kind == "paragraph" else block["items"]
             names += [part["text"] for line in lines for part in line if part.get("ref")]
         elif kind == "results":
-            names += [item["title"] for item in block["items"]]
+            names += [Sure(item["title"]) for item in block["items"]]
         elif kind == "figures":
             names += [item["label"] for item in block["items"]]
         elif kind == "cel":
@@ -252,7 +298,9 @@ def _change(document):
     """(names, people) of one stored proposal."""
     names, people = [], []
     for item in document["items"]:
-        names.append(item["target"].get("title") or "")
+        target = item["target"]
+        title = target.get("title") or ""
+        names.append(Sure(title) if target["type"] in ("alert", "incident") else title)
         for row in item.get("fields") or ():
             values = [row.get(key) for key in ("old", "new", "text")]
             if row.get("kind") == "cel_diff":
@@ -273,7 +321,8 @@ def of_chat(messages, proposals, *, tenants, people):
         if row["role"] == "user":
             users.append(body.get("text", ""))
             # The object on the screen: "Incident: Payment timeouts in Haifa".
-            names.append((body.get("context_label") or "").partition(": ")[2])
+            what, _, title = (body.get("context_label") or "").partition(": ")
+            names.append(Sure(title) if what in ("Alert", "Incident") else title)
             names += _named(body.get("screen"))
             for entry in (body.get("turn") or {}).get("tools") or ():
                 names += _named(entry.get("arguments"))
@@ -323,9 +372,14 @@ class ChatNames:
         }
 
     def _add(self, name):
+        sure = isinstance(name, Sure)
         name = " ".join(str(name).split()).strip(".,:;'`\"“”‘’ ")
         parts = _parts(name)
-        if not name or len(name) > MAX_NAME or not parts or _harmless(name):
+        if not name or len(name) > MAX_NAME or not parts:
+            return
+        if AROUND.issuperset({part.casefold() for part in parts} - {"global"}):
+            return
+        if _harmless(name) and not (sure and any(part.isalpha() for part in parts)):
             return
         # "checkout-api" also stands as "Checkout API" and "checkoutApi".
         key = tuple(part.casefold() for part in parts)
