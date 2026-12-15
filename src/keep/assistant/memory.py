@@ -103,14 +103,15 @@ def _find(conn, tenant, principal, area, key):
     ).fetchone()
 
 
-def cleared_since(conn, tenant, principal, at):
-    """Whether the user cleared everything after ``at``."""
+def cleared_at(conn, tenant, principal):
+    """When the user last cleared everything, or None. Who uses the memory or the user's
+    messages reads it first and compares it under ``lock`` before saving: a time of its own
+    would miss a Clear that had begun and not committed."""
     row = conn.execute(
-        "SELECT cleared_at>=%s AS cleared FROM assistant_memory_resets"
-        " WHERE tenant_id=%s AND principal_id=%s",
-        (at, tenant, principal),
+        "SELECT cleared_at FROM assistant_memory_resets WHERE tenant_id=%s AND principal_id=%s",
+        (tenant, principal),
     ).fetchone()
-    return bool(row and row["cleared"])
+    return row and row["cleared_at"]
 
 
 def _write(conn, tenant, principal, area, key, value):
@@ -150,14 +151,16 @@ class Known:
     changes: dict = field(default_factory=dict)  # (area, key) -> value, None to forget
     # What the current message asks for, once checked; empty when the check failed.
     verdict: dict | None = None
+    cleared_at: datetime | None = None  # the last Clear everything when the turn began
 
     def area(self, area):
         return {key: row["value"] for (kind, key), row in self.items.items() if kind == area}
 
 
 def read(conn, tenant, principal, text):
+    before = cleared_at(conn, tenant, principal)
     items = {(row["area"], row["key"]): row for row in rows(conn, tenant, principal)}
-    known = Known(items=items)
+    known = Known(items=items, cleared_at=before)
     for (area, key), row in items.items():
         if area == "words" and facts.occurs(key, text):
             known.words.append(row)
@@ -257,7 +260,8 @@ def own_words(turn):
 
 
 def quoted(turn, request):
-    return _plain(request) in _plain(turn.user_message["body"]["text"])
+    request = _plain(request)
+    return bool(request) and request in _plain(turn.user_message["body"]["text"])
 
 
 def remember(turn, args):
@@ -419,7 +423,8 @@ def _previous(row):
     if row is None:
         return None
     return {
-        "value": row["value"],
+        # As text: a stored message turns the numbers of its body into strings.
+        "value": json.dumps(row["value"], ensure_ascii=False),
         "source": row["source"],
         "state": row["state"],
         "chat_ids": [str(chat) for chat in row["chat_ids"]],
@@ -439,8 +444,7 @@ def save(conn, turn, *, answered):
         return [], {}, []
     tenant, principal = turn.tenant_id, turn.actor_id
     lock(conn, tenant, principal)
-    started = datetime.fromisoformat(turn.user_message["body"]["turn"]["started_at"])
-    if cleared_since(conn, tenant, principal, started):
+    if cleared_at(conn, tenant, principal) != known.cleared_at:
         turn.steps = [blank_step(entry) for entry in turn.steps]
         return ([_block("not_saved", text=CLEARED)] if changes else []), {}, []
     if known.used:
@@ -629,12 +633,13 @@ def undo(conn, tenant, principal, message_id, change_id):
             key,
         ).fetchone()
     else:
+        value = json.loads(previous["value"])
         area = conn.execute(
             """UPDATE assistant_memory SET value=%s,source=%s,state=%s,chat_ids=%s::uuid[],
               last_used_at=%s,revision=revision+1,updated_at=clock_timestamp()
             WHERE tenant_id=%s AND principal_id=%s AND id=%s AND revision=%s RETURNING area""",
             (
-                Jsonb(previous["value"]) if previous["value"] is not None else None,
+                Jsonb(value) if value is not None else None,
                 previous["source"],
                 previous["state"],
                 previous["chat_ids"],

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
 import logging
+import math
 from time import monotonic
 
 import anyio
@@ -301,19 +302,37 @@ def begin(request, tenant, chat_id, body):
 
 
 def counted(data):
-    """How many results a tool returned, when its data says so."""
+    """How many results a tool returned, when its data says so. The list routes give their
+    total as text."""
     if not isinstance(data, dict):
         return None
     for name in ("total", "count", "shown"):
-        if isinstance(data.get(name), int):
-            return data[name]
+        value = data.get(name)
+        if isinstance(value, str) and value.isdecimal():
+            return int(value)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
     return next((len(value) for value in data.values() if isinstance(value, list)), None)
+
+
+def _storable(value):
+    """What a model wrote as PostgreSQL's JSON takes it: without control characters, lone
+    surrogates and numbers that aren't one."""
+    if isinstance(value, str):
+        return blocks.clean(value)
+    if isinstance(value, dict):
+        return {blocks.clean(str(key)): _storable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
 
 
 def recorded(entries):
     """The turn's tool calls for the review service, at most ``RECORD_LIMIT``: arguments
     are left out first, from the last call back (assistant 4)."""
-    record = [dict(entry) for entry in entries]
+    record = [_storable(entry) for entry in entries]
     for entry in reversed(record):
         if len(json.dumps(record, default=str).encode()) <= RECORD_LIMIT:
             break
@@ -475,7 +494,10 @@ class Runner:
         turn.record.append(entry)
 
         def error(message):
-            entry["error"] = message[:200]
+            # What a memory tool says after its first sentence can name what is known about
+            # the user, and Clear everything doesn't reach the record.
+            kept = message.split(". ")[0] if call.name in MEMORY_TOOLS else message
+            entry["error"] = kept[:200]
             return error_text(call.name, message)
 
         tool = tools.get(call.name)

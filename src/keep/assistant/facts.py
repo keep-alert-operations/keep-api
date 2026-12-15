@@ -119,6 +119,8 @@ class FactArgs(ToolArgs):
             if getattr(self, name) is not None
         }
         allowed = FIELDS[self.what]
+        if self.names and not any(map(line, self.names)):
+            raise ValueError("names needs a name")
         extra = sorted(given - set(allowed))
         if extra:
             raise ValueError(f"{self.what} takes only {', '.join(allowed)}")
@@ -130,8 +132,10 @@ class FactArgs(ToolArgs):
         elif self.what == "objects":
             if not self.names:
                 raise ValueError("objects needs names")
-        elif getattr(self, self.what if self.what != "period" else "hours") in (None, "", []):
-            raise ValueError(f"{self.what} needs {allowed[0]}")
+        else:
+            value = getattr(self, allowed[0])
+            if not (line(value) if isinstance(value, str) else value):
+                raise ValueError(f"{self.what} needs {allowed[0]}")
         return self
 
 

@@ -185,6 +185,13 @@ def test_a_prefix_of_another_script_does_not_hide_a_name():
     assert given.found("It looked at checkout-api only.") == ["checkout-api"]
 
 
+def test_a_name_the_chat_spells_in_another_script_is_refused():
+    """Requirements: REV-82; assistant 15. The chat is in Hebrew, the entry in English."""
+    given = names.ChatNames(users=["תעביר את זה לדנה לוי בחיפה"])
+    said = "Asked to assign it to Dana Levi in Haifa, it answered in English for Alex in Keep."
+    assert given.found(said) == ["Dana", "Levi", "Haifa"]
+
+
 # The entries of the approved mock: wrong, needs fixing, example.
 MOCK = [
     (

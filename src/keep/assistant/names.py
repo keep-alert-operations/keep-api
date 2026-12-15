@@ -5,8 +5,8 @@ refuses an entry that shares a name with the chat it came from, whatever the pro
 said. ``ChatNames`` holds what one chat may not give away, and ``found`` returns the
 pieces of a text that must go.
 
-Its limit is in the specification: a plain dictionary word that only the user typed as
-a name, or a secret made of plain words, can't be recognised.
+Its limit is in the specification: a plain dictionary word that stands as a name only in
+what the user or an answer wrote, or a secret made of plain words, can't be recognised.
 """
 
 from __future__ import annotations
@@ -100,7 +100,8 @@ WORDS = frozenset(
     string sum summary super support suppress suppressed suppression system table tag tags target
     team teams tenant tenants test text threshold ticket tickets timeline timestamp timezone
     title total trend trigger triggered true ui unacknowledged unassigned unique unlink unowned
-    unresolved update updated url version warning warnings web widget window windows""".split()
+    unresolved update updated url version warning warnings web widget window windows
+    csv english excel hebrew pdf""".split()
 )
 
 
@@ -338,6 +339,9 @@ class ChatNames:
         hits = [match for pattern in ALWAYS for match in pattern.finditer(text)]
         hits += [match for pattern in self.patterns.values() for match in pattern.finditer(text)]
         pieces = [match.group() for match in sorted(hits, key=lambda match: match.start())]
+        # A name the chat spells in another script, such as Hebrew, matches nothing above.
+        # A quotation mark opens a sentence here, as in: an incident “Slow checkout”.
+        pieces += [w for w in _proper(re.sub('[“‘"]', ". ", text)) if not _harmless(w)]
         words = _words(text)
         for at in range(len(words) - RUN + 1):
             if tuple(words[at : at + RUN]) in self.runs:

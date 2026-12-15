@@ -71,11 +71,11 @@ class ReviewFailed(Exception):
 
 # A chat waits for review when its user wrote something new since the service first
 # started, nothing happened in it for a while (a turn ends within two minutes of its
-# message, so none can be running) and no change waits for approval.
+# message, so none can be running) and no change waits for approval. A chat that is being
+# reviewed still waits, so the page doesn't look healthy while the model hangs.
 WAITS = f"""FROM assistant_chats c LEFT JOIN assistant_chat_reviews r ON r.chat_id=c.id
   WHERE c.updated_at>clock_timestamp()-interval '{store.WINDOW}'
   AND c.updated_at<=clock_timestamp()-interval '{IDLE}'
-  AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())
   AND EXISTS(SELECT 1 FROM assistant_messages m WHERE m.tenant_id=c.tenant_id
     AND m.chat_id=c.id AND m.role='user' AND m.seq>coalesce(r.reviewed_seq,-1)
     AND m.created_at>=(SELECT first_started_at FROM assistant_review_control))
@@ -110,6 +110,7 @@ class Review:
     listed: list = field(default_factory=list)
     messages: list = field(default_factory=list)  # the user's own, for the habits call
     read_at: object = None
+    cleared_at: object = None
 
     @property
     def chat_id(self):
@@ -122,7 +123,8 @@ def claim(conn):
     chat = conn.execute(
         "SELECT c.*,coalesce(r.reviewed_seq,-1) AS reviewed_seq "
         + WAITS
-        + " AND (r.next_try_at IS NULL OR r.next_try_at<=clock_timestamp())"
+        + " AND (r.lease_until IS NULL OR r.lease_until<=clock_timestamp())"
+        " AND (r.next_try_at IS NULL OR r.next_try_at<=clock_timestamp())"
         " ORDER BY c.updated_at,c.id LIMIT 1"
     ).fetchone()
     if chat is None:
@@ -139,14 +141,20 @@ def claim(conn):
 
 
 def read(conn, review):
-    """Everything the two calls need, read before the first one."""
+    """Everything the two calls need, read before the first one. What the user wrote since
+    the chat was claimed stays for its next review: its turn may be running."""
     chat = review.chat
     tenant, principal = chat["tenant_id"], chat["principal_id"]
     control = conn.execute(
         "SELECT first_started_at,clock_timestamp() AS now FROM assistant_review_control"
     ).fetchone()
     first, review.read_at = control["first_started_at"], control["now"]
-    every = store.messages(conn, tenant, chat["id"])
+    review.cleared_at = memory.cleared_at(conn, tenant, principal)
+    every = [
+        row
+        for row in store.messages(conn, tenant, chat["id"])
+        if row["created_at"] <= chat["updated_at"]
+    ]
     sent = [row for row in every if row["created_at"] >= first]
     fresh = _questions_first([row for row in sent if row["seq"] > chat["reviewed_seq"]])
     part = fresh[:NEW]
@@ -237,7 +245,7 @@ def save(conn, review, found, learned):
     seen, kept = problems.save(conn, found, principal), []
     if learned:
         memory.lock(conn, tenant, principal)
-        if not memory.cleared_since(conn, tenant, principal, review.read_at):
+        if memory.cleared_at(conn, tenant, principal) == review.cleared_at:
             kept = memory.learn(conn, tenant, principal, learned)
     conn.execute("UPDATE assistant_review_control SET last_review_at=clock_timestamp()")
     return seen, kept

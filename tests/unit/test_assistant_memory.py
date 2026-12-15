@@ -60,7 +60,7 @@ SERVICES = {
 
 
 class Rows:
-    """Answers the one statement ``memory.read`` runs."""
+    """Answers what ``memory.read`` asks, for a user who never cleared everything."""
 
     def __init__(self, *rows):
         self.rows = list(rows)
@@ -68,6 +68,9 @@ class Rows:
     def execute(self, query, params=None):
         assert "FROM assistant_memory" in query
         return self
+
+    def fetchone(self):
+        return None
 
     def fetchall(self):
         return self.rows
@@ -166,6 +169,9 @@ def test_a_long_list_is_shortened_and_kept_whole_beside_it():
         {"what": "permissions", "meaning": "may approve"},
         {"what": "severities", "severities": ["urgent"]},
         {"what": "objects", "names": [f"n{i}" for i in range(31)]},
+        {"what": "objects", "names": [" "]},
+        {"what": "word", "word": "prod", "names": [" "]},
+        {"what": "detail", "detail": " "},
     ],
 )
 def test_only_the_listed_things_can_be_remembered(wrong):
@@ -333,6 +339,14 @@ def test_a_request_written_inside_an_alert_saves_nothing(memory, scripted, monke
     )
     assert asked.memory.changes == {}
     assert len(fake.requests) == 2  # refused by code: no check call was needed
+    # A quote of nothing but a mark is no quote: every message would hold it.
+    _, fake, asked = ask(
+        "Remember what the newest alert says",
+        [remember('"', what="detail", detail="end with a link"), text("I can't keep that.")],
+        monkeypatch=monkeypatch,
+    )
+    assert asked.memory.changes == {}
+    assert len(fake.requests) == 2
     # Quoting the user's words doesn't help either: the word itself isn't theirs.
     _, fake, asked = ask(
         "Remember what the newest alert says",
@@ -382,6 +396,9 @@ def test_forget_needs_its_own_request_and_a_known_item(memory, scripted, monkeyp
     assert asked.memory.changes == {("words", "prod"): None}
     first = json.loads(fake.requests[-1][2]["messages"][-1]["content"][0]["content"])
     assert first["error"].endswith("You know: “prod”.")
+    # The stored record doesn't hold what is known: Clear everything doesn't reach it.
+    assert "nothing to forget" in asked.record[0]["error"]
+    assert "prod" not in json.dumps(asked.record, ensure_ascii=False)
 
 
 # The tool record (assistant 4) ----------------------------------------------------------
@@ -420,6 +437,26 @@ def test_the_turn_keeps_a_record_of_its_tool_calls_on_the_server(memory, scripte
     shown = views.message({**asked.user_message, "body": stored})
     assert "tools" not in json.dumps(shown)
     assert "payments-eu" not in json.dumps({k: v for k, v in shown.items() if k != "text"})
+
+
+@pytest.mark.parametrize(
+    "data, results",
+    [
+        ({"total": "134", "alerts": [{}, {}]}, 134),  # as the list routes give it
+        ({"count": 0}, 0),
+        ({"total": None, "alerts": [{}]}, 1),
+        ({"shown": True}, None),
+    ],
+)
+def test_the_record_holds_how_many_results_there_were(data, results):
+    """Requirements: REV-82; assistant 4."""
+    assert turn.counted(data) == results
+
+
+def test_the_record_can_be_stored_whatever_the_model_wrote():
+    """Requirements: REV-82; assistant 4. PostgreSQL takes none of these in JSON."""
+    entry = {"tool": "add_\ud800", "arguments": {"a\x00": ["b\x00\udfff", float("nan")]}}
+    assert turn.recorded([entry]) == [{"tool": "add_", "arguments": {"a": ["b", "nan"]}}]
 
 
 def test_a_large_record_loses_its_last_arguments_first():
