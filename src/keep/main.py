@@ -242,6 +242,9 @@ def create_app(settings=None, db=None):
     from keep.assistant.routes import router as assistant
 
     app.include_router(assistant)
+    from keep.assistant.problem_routes import router as assistant_problems
+
+    app.include_router(assistant_problems)
     return app
 
 

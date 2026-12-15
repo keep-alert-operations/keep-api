@@ -1,7 +1,8 @@
 """What the assistant got wrong (REV-82, assistant 14 and 15).
 
 The review service's problems call: what it is given, what it may answer, and how an
-entry is checked and stored. The list has no tenant and no names; a sighting holds the
+entry is checked and stored. At the end, what the page under Administration reads and
+changes. The list has no tenant and no names; a sighting holds the
 message's ID, the person and the time.
 """
 
@@ -16,6 +17,7 @@ from pydantic import Field, ValidationError
 
 from keep.assistant import blocks, selection, views
 from keep.assistant.operations import ToolArgs
+from keep.shared.errors import AppError
 
 TYPES = ("misunderstood", "wrong_answer", "wrong_change", "missing_ability", "needless_question")
 STATES = ("open", "fixed", "dismissed")
@@ -422,3 +424,97 @@ def save(conn, found, principal):
                 )
                 outcomes.append((number, "came_back", kind))
     return outcomes
+
+
+# The page (assistant 15) -----------------------------------------------------------------
+
+_SELECT = """
+  SELECT p.*,s.times,s.users,s.last_seen_at,s.since_fix,c.changed_at,who.display_name AS changed_by
+  FROM assistant_problems p
+  CROSS JOIN LATERAL (
+    SELECT count(*) AS times,count(DISTINCT principal_id) AS users,max(sent_at) AS last_seen_at,
+      count(*) FILTER (WHERE sent_at>p.fixed_at) AS since_fix
+    FROM assistant_problem_sightings WHERE problem_number=p.number) s
+  LEFT JOIN LATERAL (
+    SELECT changed_at,principal_id FROM assistant_problem_changes
+    WHERE problem_number=p.number ORDER BY id DESC LIMIT 1) c ON true
+  LEFT JOIN principals who ON who.id=c.principal_id"""
+
+
+def view(row):
+    names = ("number", "type", *LIMITS, "state", "times", "users", "last_seen_at", "came_back")
+    result = {name: row[name] for name in (*names, "revision")}
+    if row["fixed_at"] is not None:
+        result |= {"fixed_at": row["fixed_at"], "since_fix": row["since_fix"]}
+    if row["changed_at"] is not None:
+        result |= {"changed_at": row["changed_at"], "changed_by": row["changed_by"]}
+    return result
+
+
+def page(conn, state, came_back, limit, after):
+    """One row more than ``limit`` when there are more, most frequent first."""
+    where, args = "state=%s AND (came_back>0 OR NOT %s)", [state, came_back]
+    if after:
+        where += " AND (times,last_seen_at,number)<(%s,%s,%s)"
+        args += after
+    return conn.execute(
+        f"SELECT * FROM ({_SELECT}) listed WHERE {where}"
+        " ORDER BY times DESC,last_seen_at DESC,number DESC LIMIT %s",
+        (*args, limit + 1),
+    ).fetchall()
+
+
+def counts(conn, state):
+    """Entries by status, and how many of those in ``state`` came back."""
+    return conn.execute(
+        f"SELECT {','.join(f"count(*) FILTER (WHERE state='{name}') AS {name}" for name in STATES)},"
+        "count(*) FILTER (WHERE state=%s AND came_back>0) AS came_back FROM assistant_problems",
+        (state,),
+    ).fetchone()
+
+
+def service(conn, configured):
+    """What the page says about the review service. Without chats to review nothing calls
+    the model, so failures count only while chats wait."""
+    row = conn.execute(
+        """SELECT last_review_at,waiting_chats,
+          coalesce(heartbeat_at<clock_timestamp()-interval '5 minutes',true)
+          OR waiting_chats>0 AND coalesce(
+            failing_since<=clock_timestamp()-interval '15 minutes',false) AS stopped
+        FROM assistant_review_control"""
+    ).fetchone()
+    return {
+        "state": "off" if not configured else "stopped" if row["stopped"] else "running",
+        "last_review_at": row["last_review_at"],
+        "chats_waiting": row["waiting_chats"],
+    }
+
+
+def change(conn, number, state, principal, expected_revision):
+    """Set an entry's status: the entry, and the outcome for the log (None when it already
+    had that status)."""
+    row = conn.execute(
+        "SELECT state,revision FROM assistant_problems WHERE number=%s FOR UPDATE", (number,)
+    ).fetchone()
+    if row is None:
+        raise AppError("not_found", "Resource was not found.", 404)
+    if str(row["revision"]) != expected_revision:
+        raise AppError("revision_conflict", "Its status changed meanwhile.", 409)
+    outcome = None
+    if row["state"] != state:
+        # Reopening by hand forgets the fix: what comes next isn't a return.
+        conn.execute(
+            """UPDATE assistant_problems SET state=%(state)s,revision=revision+1,
+              came_back=CASE WHEN %(state)s='open' THEN 0 ELSE came_back END,
+              fixed_at=CASE %(state)s WHEN 'open' THEN NULL WHEN 'fixed' THEN clock_timestamp()
+                ELSE fixed_at END
+            WHERE number=%(number)s""",
+            {"state": state, "number": number},
+        )
+        conn.execute(
+            "INSERT INTO assistant_problem_changes(problem_number,state,principal_id,changed_at)"
+            " VALUES(%s,%s,%s,clock_timestamp())",
+            (number, state, principal),
+        )
+        outcome = "reopened" if state == "open" else state
+    return conn.execute(f"{_SELECT} WHERE p.number=%s", (number,)).fetchone(), outcome
