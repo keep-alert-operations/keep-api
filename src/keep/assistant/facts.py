@@ -1,9 +1,10 @@
 """One thing the assistant can know about a user: its shape and its words (REV-82,
-assistant 13).
+REV-83, assistant 13).
 
-The list is closed. ``FactArgs`` is what a model writes, both in the ``remember`` tool
-and in the review service's habits call; ``fact`` turns it into an area, a key and a
-stored value, and ``label`` turns a stored value back into the words the user reads.
+``FactArgs`` is what a model writes, both in the ``remember`` tool and in the review
+service's habits call. Its list is closed; only ``remember`` also takes a note, in the
+user's own words. ``fact`` turns it into an area, a key and a stored value, and ``label``
+turns a stored value back into the words the user reads.
 Nothing here reads or writes PostgreSQL.
 """
 
@@ -11,17 +12,19 @@ from __future__ import annotations
 
 import re
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from pydantic import Field, model_validator
 
 from keep.assistant import blocks
 from keep.assistant.operations import ToolArgs
 
-AREAS = ("words", "usual", "style")
+AREAS = ("words", "usual", "style", "notes")
 USUAL = ("period", "severities", "status", "objects", "order")
 STYLE = ("length", "detail", "language")
 MAX_WORD = 60
 MAX_NAMES = 30
+MAX_NOTE = 200
 
 What = Literal[
     "word",
@@ -37,7 +40,8 @@ What = Literal[
 Habit = Literal["period", "severities", "status", "objects", "order"]
 NamesAre = Literal["objects", "applications", "components", "nodes", "sites", "people", "names"]
 Severity = Literal["critical", "high", "medium", "low", "error", "major", "warning", "clear"]
-# The fields each kind of fact takes; a word takes a meaning or names.
+# The fields each kind of fact takes; a word takes a meaning or names. Only ``remember``
+# has the fields of a note.
 FIELDS = {
     "word": ("word", "meaning", "names", "names_are"),
     "period": ("hours",),
@@ -48,6 +52,7 @@ FIELDS = {
     "length": ("length",),
     "detail": ("detail",),
     "language": ("language",),
+    "note": ("note", "replaces"),
 }
 _QUOTES = "\"'`“”„‘’«»"
 
@@ -116,7 +121,7 @@ class FactArgs(ToolArgs):
         given = {
             name
             for name in {field for fields in FIELDS.values() for field in fields}
-            if getattr(self, name) is not None
+            if getattr(self, name, None) is not None
         }
         allowed = FIELDS[self.what]
         if self.names and not any(map(line, self.names)):
@@ -145,7 +150,10 @@ def _names(args):
 
 
 def fact(args):
-    """(area, key, value) of one validated fact."""
+    """(area, key, value) of one validated fact. A note's key says nothing: it stays when
+    the note is forgotten, and when its words change."""
+    if args.what == "note":
+        return "notes", uuid4().hex, {"note": line(args.note)}
     if args.what == "word":
         value = {"term": line(args.word).strip(_QUOTES + " ")}
         value.update(_names(args) if args.names else {"meaning": line(args.meaning)})
@@ -206,6 +214,8 @@ def label(area, key, value):
             return name, ": " + value["meaning"], None
         shown, whole = _short(value["names"]), _and(value["names"])
         return name, ": " + shown, (": " + whole) if whole != shown else None
+    if area == "notes":
+        return f"“{value['note']}”", "", None
     if key == "period":
         return _period(value["hours"]), " when you give no time", None
     if key == "severities":
@@ -225,9 +235,12 @@ def label(area, key, value):
     return _capital(value["detail"]), "", None
 
 
-def receipt(area, key, value, *, forgotten=False):
-    """(name, text) of a receipt: "“prod” means payments-eu", "“tonight” was …"."""
+def receipt(area, key, value, *, forgotten=False, before=None):
+    """(name, text) of a receipt: "“prod” means payments-eu", "“tonight” was …". A note
+    that took another's place names it, because nothing else of the old one is left."""
     name, text, _ = label(area, key, value)
+    if area == "notes" and before and before != value:
+        text = " instead of " + label(area, key, before)[0]
     if area == "words":
         text = (" was " if forgotten else " means ") + text.removeprefix(": ")
     return name, text
