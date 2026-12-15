@@ -479,6 +479,7 @@ def test_a_choice_is_the_one_the_message_states(memory, scripted, monkeypatch): 
         (["Three have alerts: payments-api and ledger-db."], False, False),
         ([], True, False),  # only this turn's lookup has them
         (["One has alerts: payments-api."], True, False),
+        (["Two have alerts: payments-api-v2 and ledger-db."], True, False),
     ],
 )
 def test_names_are_the_users_or_ones_they_saw_and_pointed_at(
