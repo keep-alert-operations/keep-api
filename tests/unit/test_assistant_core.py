@@ -1156,8 +1156,15 @@ def test_turn_logs_carry_no_text_cel_or_secrets_and_metrics_are_closed(
         "keep_assistant_items_total": ("outcome", {"applied", "not_applied"}),
     }
     seen = set()
+    # The review service's own metrics (REV-82), here when its tests ran before.
+    review = {
+        "keep_assistant_problems",
+        "keep_assistant_chats_waiting",
+        "keep_assistant_oldest_wait_seconds",
+        "keep_assistant_entries_refused",
+    }
     for family in REGISTRY.collect():
-        if not family.name.startswith("keep_assistant"):
+        if not family.name.startswith("keep_assistant") or family.name in review:
             continue
         for sample in family.samples:
             if sample.name.endswith("_created"):

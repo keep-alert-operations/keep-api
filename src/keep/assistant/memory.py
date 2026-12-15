@@ -35,6 +35,7 @@ from keep.assistant.tools import Outcome, Tool, ToolRefused
 log = logging.getLogger("keep.assistant")
 
 MAX_ITEMS = 50
+MAX_LEARNED = 40  # the review service leaves room for what the user says
 FADE = "60 days"
 CHECK_SECONDS = 20
 ITEM_NOT_FOUND = ("not_found", "I no longer know this.", 404)
@@ -481,6 +482,50 @@ def _count(conn, tenant, principal):
         " AND state='active'",
         (tenant, principal),
     ).fetchone()["n"]
+
+
+def learn(conn, tenant, principal, habits):
+    """Store what the review service found: ``(FactArgs, chat IDs)`` each. What the user
+    told, or had forgotten, stays as it is; (outcome, area) for the log."""
+    outcomes = []
+    for args, chats in habits:
+        area, key, value = facts.fact(args)
+        # Without a row lock: row-level security hides from a locking read what the
+        # service may not write. The caller's ``lock`` keeps other writers out.
+        row = conn.execute(
+            "SELECT source,state,chat_ids FROM assistant_memory WHERE tenant_id=%s"
+            " AND principal_id=%s AND area=%s AND key=%s",
+            (tenant, principal, area, key),
+        ).fetchone()
+        if row is not None and (row["source"] == "told" or row["state"] == "forgotten"):
+            continue
+        if row is None and _count(conn, tenant, principal) >= MAX_LEARNED:
+            continue
+        if row is not None:
+            chats = {*map(str, row["chat_ids"]), *map(str, chats)}
+        conn.execute(
+            """INSERT INTO assistant_memory AS m(id,tenant_id,principal_id,area,key,value,source,
+              chat_ids,last_used_at,created_at,updated_at)
+            VALUES(%s,%s,%s,%s,%s,%s,'learned',%s::uuid[],clock_timestamp(),clock_timestamp(),
+              clock_timestamp())
+            ON CONFLICT (tenant_id,principal_id,area,key) DO UPDATE SET value=excluded.value,
+              chat_ids=excluded.chat_ids,revision=m.revision+1,last_used_at=clock_timestamp(),
+              updated_at=clock_timestamp()""",
+            (uuid4(), tenant, principal, area, key, Jsonb(value), sorted(map(str, chats))),
+        )
+        if row is None:
+            outcomes.append(("learned", area))
+    return outcomes
+
+
+def expire(conn):
+    """Delete what was learned and then not used for 60 days; how many per area."""
+    rows = conn.execute(
+        f"""WITH gone AS (DELETE FROM assistant_memory WHERE source='learned' AND state='active'
+          AND last_used_at<=clock_timestamp()-interval '{FADE}' RETURNING area)
+        SELECT area,count(*) AS n FROM gone GROUP BY area"""
+    ).fetchall()
+    return {row["area"]: row["n"] for row in rows}
 
 
 def record(outcomes, **more):

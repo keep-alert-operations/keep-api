@@ -79,5 +79,8 @@ RUN chgrp -R 0 /app && chmod -R g=rX /app
 USER 1001:0
 # Fail the build on missing Linux runtime libraries or an unusable native CEL wheel.
 # Also fail it when the native HTTP parser or event loop wheel is missing.
-RUN python -c "import keep.main; import httptools, uvloop; from cel_expr_python import cel; assert cel.NewEnv().compile('true').return_type() == cel.Type.BOOL"
+RUN python -c "import keep.main, keep.assistant.review; import httptools, uvloop; from cel_expr_python import cel; assert cel.NewEnv().compile('true').return_type() == cel.Type.BOOL"
+# The Git revision of the build, for the logs and the assistant's problems page.
+ARG KEEP_SERVICE_VERSION=""
+ENV KEEP_SERVICE_VERSION=$KEEP_SERVICE_VERSION
 CMD ["python", "-m", "keep.api_cli"]
