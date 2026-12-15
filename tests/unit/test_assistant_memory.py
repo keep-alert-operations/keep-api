@@ -567,16 +567,18 @@ def test_a_note_is_kept_in_the_users_own_words(memory, scripted, monkeypatch):  
                 ),
                 ("remember", {"request": "Remember that", "what": "note", "note": "I work nights"}),
                 ("remember", {"request": "Remember that", "what": "note", "note": "Call me Sam"}),
+                ("remember", {"request": "Remember that", "what": "note", "note": 'אני בצה"ל'}),
             ),
             verdict(remember=True),
             text(""),
         ],
         monkeypatch=monkeypatch,
-        earlier=["Hi,  i work\nnights. What is firing?"],
+        earlier=["Hi,  i work\nnights. What is firing?", "תזכור שאני בצה״ל"],
     )
     assert [(area, value) for (area, _), value in asked.memory.changes.items()] == [
         ("notes", {"note": "I work nights"}),
         ("notes", {"note": "Call me Sam"}),
+        ("notes", {"note": 'אני בצה"ל'}),
     ]
 
 

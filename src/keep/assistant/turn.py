@@ -301,7 +301,7 @@ def begin(request, tenant, chat_id, body):
             history=_history(conn, tenant, chat_id, rows),
             known=_known(conn, tenant, chat_id),
             shown=memory.shown(rows),
-            offered=memory.offered(rows),
+            offered=memory.offered(store.replies_with_buttons(conn, tenant, chat_id)),
             memory=memory.read(conn, tenant, actor["id"], body.text),
         )
 

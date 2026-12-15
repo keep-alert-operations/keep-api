@@ -176,6 +176,7 @@ class Known:
     words: list = field(default_factory=list)  # the known words the message holds
     used: set = field(default_factory=set)  # item ids
     changes: dict = field(default_factory=dict)  # (area, key) -> value, None to forget
+    full: str | None = None  # why the last thing to remember had no place
     # What the current message asks for and states, once checked; empty when the check failed.
     verdict: dict | None = None
     cleared_at: datetime | None = None  # the last Clear everything when the turn began
@@ -329,7 +330,7 @@ class HabitArgs(ToolArgs):
 def _plain(text):
     """Text for the quote check: one line, no case and one kind of quotation mark."""
     text = facts.line(text).casefold()
-    for mark in "“”„‘’«»`'":
+    for mark in "“”„‘’«»`'״׳":
         text = text.replace(mark, '"')
     return text.strip('" ')
 
@@ -462,13 +463,18 @@ def remember(turn, args):
         key = same or old or key
         if same and old and same != old:
             known.changes[area, old] = None
+            if (area, old) not in known.items:  # only this turn knew it
+                del known.changes[area, old]
     staged = {at for at, change in known.changes.items() if change is not None}
     kept = {at for at in known.items if at not in known.changes} | staged
     if (area, key) not in kept:
+        known.full = None
         if len(kept) >= MAX_ITEMS:
-            raise ToolRefused("Nothing was saved: " + FULL)
-        if area == "notes" and len(_notes(known)) >= MAX_NOTES:
-            raise ToolRefused("Nothing was saved: " + FULL_NOTES)
+            known.full = FULL
+        elif area == "notes" and len(_notes(known)) >= MAX_NOTES:
+            known.full = FULL_NOTES
+        if known.full:  # the reply gets a receipt that says so, whatever the model writes
+            raise ToolRefused("Nothing was saved: " + known.full)
     known.changes[area, key] = value
     return _staged(area, key, value)
 
@@ -663,8 +669,9 @@ def save(conn, turn, *, answered):
     turn's steps no longer show what was used."""
     known = turn.memory
     changes = known.changes if answered else {}
+    receipts = [_block("not_saved", text=known.full)] if answered and known.full else []
     if not (known.used or changes):
-        return [], {}, []
+        return receipts, {}, []
     tenant, principal = turn.tenant_id, turn.actor_id
     lock(conn, tenant, principal)
     if cleared_at(conn, tenant, principal) != known.cleared_at:
@@ -676,7 +683,7 @@ def save(conn, turn, *, answered):
             " WHERE tenant_id=%s AND principal_id=%s AND id=ANY(%s) AND state='active'",
             (tenant, principal, list(known.used)),
         )
-    receipts, undo, outcomes = [], {}, []
+    undo, outcomes = {}, []
     for (area, key), value in changes.items():
         row = _find(conn, tenant, principal, area, key)
         active = row is not None and row["state"] == "active"
