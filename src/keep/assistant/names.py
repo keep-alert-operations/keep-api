@@ -12,6 +12,7 @@ a name, or a secret made of plain words, can't be recognised.
 from __future__ import annotations
 
 from functools import cache
+import itertools
 import re
 
 # The made-up people of the examples.
@@ -43,6 +44,7 @@ PLAIN = re.compile(
 )
 _PART = re.compile(r"[^\W_]+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_LETTERS = re.compile(r"(?<![^\W_])[^\W\d_]{2,}(?![^\W_])")
 _TOKEN = re.compile(r"[^\s\"“”«»„()\[\]{}<>,;!?|=/\\]+")
 _WORD = re.compile(r"\d+(?:[.,:]\d+)+|[^\W_]+(?:'[^\W_]+)?")  # a time is one word
 _LATIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
@@ -159,6 +161,22 @@ def _tokens(text):
             yield token
 
 
+def _proper(text):
+    """Capitalised words inside a sentence: "timeouts in Haifa"."""
+    for match in _LETTERS.finditer(text):
+        before = text[: match.start()].rstrip(" \t\"'“‘(")
+        if match.group()[0].isupper() and before and before[-1] not in ".!?:;-–•\n":
+            yield match.group()
+
+
+def _pairs(name):
+    """Two words in a row that aren't ordinary: part of a title still names it."""
+    words, known = _PART.findall(name), allowed()
+    for pair in itertools.pairwise(words):
+        if not any(word.casefold() in known or word.isdigit() for word in pair):
+            yield " ".join(pair)
+
+
 def _words(text):
     return [word.casefold() for word in _WORD.findall(text.replace("’", "'"))]
 
@@ -253,6 +271,8 @@ def of_chat(messages, proposals, *, tenants, people):
         body = row["body"]
         if row["role"] == "user":
             users.append(body.get("text", ""))
+            # The object on the screen: "Incident: Payment timeouts in Haifa".
+            names.append((body.get("context_label") or "").partition(": ")[2])
             names += _named(body.get("screen"))
             for entry in (body.get("turn") or {}).get("tools") or ():
                 names += _named(entry.get("arguments"))
@@ -279,12 +299,16 @@ class ChatNames:
         self.patterns = {}
         for name in names:
             self._add(name)
+            for pair in _pairs(str(name)):
+                self._add(pair)
         for person in people:
             self._add(person)
             for part in _PART.findall(person):
                 if len(part) > 1 and not part.isdigit():
                     self._add(part)
-        for text in (*texts, *users, *names):
+        for text in map(str, (*texts, *users, *names)):
+            for word in _proper(text):
+                self._add(word)
             for token in _tokens(text):
                 # A host name also gives away its labels, and a Hebrew prefix isn't
                 # part of the name it stands before ("ב-checkout-api").

@@ -73,7 +73,6 @@ def chat():
         0,
         "is checkout-api down? PaymentGateway looked wrong since the release of this morning",
         context_label="Incident: Slow checkout",
-        screen={"kind": "incident", "title": "Slow checkout"},
         turn={
             "state": "done",
             "tools": [
@@ -162,6 +161,22 @@ def test_an_entry_never_gives_a_name_away(leak):
     """Requirements: REV-82; assistant 15; plan A5."""
     found = chat_names().found(f"Asked about {leak}, it answered something else.")
     assert found, leak
+
+
+def test_a_part_of_a_title_gives_it_away_too():
+    """Requirements: REV-82; assistant 15."""
+    given = names.ChatNames(
+        names=["Payment timeouts in Haifa"], texts=["Assigned to Amir Tal."], users=["Is Acme up?"]
+    )
+    said = "Asked about payment timeouts in Haifa for Acme, it named Amir."
+    assert given.found(said) == [
+        "payment timeouts in Haifa",
+        "payment timeouts",
+        "Haifa",
+        "Acme",
+        "Amir",
+    ]
+    assert given.found("Asked about a payment in two places, it named one person.") == []
 
 
 def test_a_prefix_of_another_script_does_not_hide_a_name():
@@ -254,7 +269,7 @@ def test_the_entries_of_the_mock_are_accepted(entry):
     given = names.of_chat([asked, answered], [], tenants=["Global"], people=["Alex Morag"])
     texts = dict(zip(problems.LIMITS, entry, strict=True))
     assert (
-        problems.refusals(problems.Problem([asked], type="wrong_answer", texts=texts), given) == []
+        problems.refused(problems.Problem([asked], type="wrong_answer", texts=texts), given) == []
     )
 
 
@@ -297,6 +312,15 @@ def test_only_new_messages_and_listed_numbers_count():
     assert len(accepted(*[found() for _ in range(5)])) == problems.MAX_PROBLEMS
     # An answer without the list isn't "no problems".
     assert problems.entries({}, "problems", problems.Found) is None
+
+
+def test_a_long_text_keeps_its_whole_sentences():
+    """Requirements: REV-82; assistant 15."""
+    entry = found(messages=["M2"], wrong="It did. " * 30, needs_fixing="word " * 60)
+    read = problems.entries({"problems": [entry]}, "problems", problems.Found)
+    (problem,) = problems.accepted(read, {"M2": user(2, "new")}, 2, set())
+    assert problem.texts["wrong"] == ("It did. " * 20).strip()
+    assert problem.texts["needs_fixing"] == ("word " * 31).strip() + "…"
 
 
 def spoken(chat_id, seq, text):
@@ -389,7 +413,7 @@ def test_a_leaking_entry_is_rewritten_once_and_then_dropped():
     kept = service({"problems": [LEAK]}, {"entries": [CLEAN]})
     (problem,), refused = asyncio.run(kept.find_problems(reviewed()))
     assert problem.texts["example"] == CLEAN["example"] and refused == 0
-    assert "checkout-api" in kept.client.calls[1].text.split("What must change:")[1]
+    assert "checkout-api" in kept.client.calls[1].text.split("May not be in it:")[1]
 
     for again in (CLEAN | {"example": "Asked if Checkout API was down."}, {"entry": 5}):
         dropped = service({"problems": [LEAK]}, {"entries": [again]})

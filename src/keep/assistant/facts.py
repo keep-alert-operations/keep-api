@@ -247,8 +247,14 @@ def for_model(value):
     return {name: item for name, item in value.items() if name != "term"}
 
 
+# Hebrew writes "in", "the", "from" and the like as letters in front of the word; "the"
+# disappears after "in" and "to".
+_PREFIX = "[ובהלמשכ]{0,3}"
+
+
 def occurs(key, text):
     """Whether a known word stands in a text as whole words, whatever the case."""
+    word = re.escape(key.removeprefix("ה") if len(key) > 2 else key)
     return (
-        re.search(rf"(?<!\w){re.escape(key)}(?!\w)", " ".join(text.split()).casefold()) is not None
+        re.search(rf"(?<!\w){_PREFIX}{word}(?!\w)", " ".join(text.split()).casefold()) is not None
     )

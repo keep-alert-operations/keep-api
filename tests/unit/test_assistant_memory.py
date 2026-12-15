@@ -252,6 +252,22 @@ def test_a_word_is_matched_as_a_whole_word(message, holds):
     assert bool(known(message, row(**PROD)).words) is holds
 
 
+@pytest.mark.parametrize(
+    ("message", "holds"),
+    [
+        ("מה פתוח בשירותים שלי?", True),
+        ("תראה את השירותים שלי", True),
+        ("משהו חדש מהשירותים שלי?", True),
+        ("מה פתוח בשירותים של דנה?", False),
+    ],
+)
+def test_a_hebrew_word_is_matched_behind_its_prefixes(message, holds):
+    """Requirements: REV-82; assistant 13."""
+    mine = {"what": "word", "word": "השירותים שלי", "names": ["checkout-api"]}
+    assert bool(known(message, row(**mine)).words) is holds
+    assert bool(known("מה פתוח ב-prod וגם בprod?", row(**PROD)).words)
+
+
 # On explicit request only (A11) --------------------------------------------------------
 
 

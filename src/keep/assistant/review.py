@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 import hashlib
+import json
 import logging
 import re
 import signal
@@ -374,22 +375,22 @@ class Service:
             reported, labels, review.first_new, {row["number"] for row in given}
         )
         new = [problem for problem in found if problem.number is None]
-        refused = [p for p in new if problems.refusals(p, review.names)]
+        refused = [p for p in new if problems.refused(p, review.names)]
         if refused:
             await self.rewrite(refused, review.names)
-        dropped = [p for p in refused if problems.refusals(p, review.names)]
+        dropped = [p for p in refused if problems.refused(p, review.names)]
         await self.match([p for p in new if p not in dropped], rest)
         return [p for p in found if p not in dropped], len(dropped)
 
     async def rewrite(self, refused, chat_names):
         """The one chance to write refused entries again."""
-        reasons = [
-            f"Entry {at}: {'; '.join(problems.refusals(problem, chat_names))}"
+        words = [
+            f"Entry {at}: {json.dumps(problems.refused(problem, chat_names), ensure_ascii=False)}"
             for at, problem in enumerate(refused, 1)
         ]
         answer = await self.ask(
             problems.REWRITE_PROMPT,
-            problems.numbered(refused) + "\n\nWhat must change:\n" + "\n".join(reasons),
+            problems.numbered(refused) + "\n\nMay not be in it:\n" + "\n".join(words),
             problems.REWRITE,
             lambda given: problems.entries(given, "entries", problems.Rewritten),
         )

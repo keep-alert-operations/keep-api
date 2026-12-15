@@ -28,7 +28,8 @@ something only they can explain, such as "my services" or "prod". Report it when
 say or clearly show what it stands for. Not for ordinary words, Keep's own terms, or a name that \
 means only itself. Write names exactly as the user typed them.
 - period (hours), severities, status, objects (names), order: what they look at by default. \
-Report it when they ask for the same choice again and again, in different chats.
+Report it when they ask for the same choice again and again, in different chats. Names that \
+belong to a word of theirs are reported with that word only, not as objects too.
 - length, detail, language: how they want answers. Report it when they ask for it.
 
 Rules:
