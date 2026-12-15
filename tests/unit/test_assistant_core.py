@@ -484,6 +484,10 @@ ALLOWED = {
     "propose_rule_edit",
     "propose_rule_enable",
     "propose_rule_disable",
+    # What the assistant knows about the user (REV-82, assistant 13).
+    "remember",
+    "forget",
+    "use_habit",
 }
 
 

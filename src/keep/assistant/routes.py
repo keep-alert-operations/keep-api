@@ -17,10 +17,11 @@ from pydantic import Field, field_validator
 
 from keep.access import ROLE_RANK, authorize
 from keep.models import StrictModel, uuid_string
+from keep.serialization import wire
 from keep.shared.errors import AppError
 from keep.shared.transactions import command_result, save_result
 
-from keep.assistant import approval, store, turn, views
+from keep.assistant import approval, memory, store, turn, views
 from keep.assistant.selection import SelectedAlertIds
 from keep.live import BoundedStream
 
@@ -215,3 +216,67 @@ def prepare_again(tenant_id: str, proposal_id: str, body: CommandBody, request: 
 def undo(tenant_id: str, proposal_id: str, body: CommandBody, request: Request):
     enabled(request)
     return approval.undo(request, tenant_id, proposal_id, body)
+
+
+# What the assistant knows about the caller (REV-82, assistant 13). Receipts hold IDs
+# and the outcome only, never a word or a value.
+
+
+class UndoMemoryBody(CommandBody):
+    message_id: str
+    change_id: str
+    _ids = field_validator("message_id", "change_id")(uuid_string)
+
+
+def _memory_command(request, tenant, operation, body, run, *, target=None):
+    """Run one memory command: ``run(conn, principal)`` returns its answer and, for the
+    log, the area it changed (None for all of them)."""
+    enabled(request)
+    with request.app.state.db.transaction() as conn:
+        actor, _, _ = authorize(conn, request, tenant, mutation=True)
+        key = f"{tenant}:{actor['id']}:assistant-memory-{operation}"
+        payload = {"target": target, **body.model_dump()}
+        stored, fingerprint = command_result(conn, key, body.command_id, payload)
+        if stored is not None:
+            return stored
+        data, outcome, area = run(conn, str(actor["id"]))
+        answer = save_result(conn, key, body.command_id, fingerprint, {"data": data, "meta": {}})
+    memory.record([(outcome, area)])
+    return answer
+
+
+@router.get("/memory")
+def read_memory(tenant_id: str, request: Request):
+    enabled(request)
+    with request.app.state.db.transaction() as conn:
+        actor, _, _ = authorize(conn, request, tenant_id)
+        rows = memory.rows(conn, tenant_id, actor["id"])
+    return {"data": {"items": wire([memory.view(row) for row in rows])}, "meta": {}}
+
+
+@router.post("/memory/clear")
+def clear_memory(tenant_id: str, body: CommandBody, request: Request):
+    def run(conn, principal):
+        memory.clear(conn, tenant_id, principal)
+        return {"state": "cleared"}, "cleared", None
+
+    return _memory_command(request, tenant_id, "clear", body, run)
+
+
+@router.post("/memory/undo")
+def undo_memory(tenant_id: str, body: UndoMemoryBody, request: Request):
+    def run(conn, principal):
+        area = memory.undo(conn, tenant_id, principal, body.message_id, body.change_id)
+        data = {"message_id": body.message_id, "change_id": body.change_id, "state": "undone"}
+        return data, "undone", area
+
+    return _memory_command(request, tenant_id, "undo", body, run)
+
+
+@router.post("/memory/{item_id}/forget")
+def forget_memory(tenant_id: str, item_id: str, body: CommandBody, request: Request):
+    def run(conn, principal):
+        row = memory.forget_item(conn, tenant_id, principal, item_id)
+        return {"id": item_id, "state": "forgotten"}, "forgotten", row["area"]
+
+    return _memory_command(request, tenant_id, "forget", body, run, target=item_id)

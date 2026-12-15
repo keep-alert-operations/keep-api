@@ -100,6 +100,20 @@ def message(conn, tenant, chat_id, message_id):
     ).fetchone()
 
 
+def owned_message(conn, tenant, principal, message_id):
+    """A message in one of the caller's chats that is still visible, else 404."""
+    row = conn.execute(
+        f"""SELECT m.id,m.chat_id FROM assistant_messages m JOIN assistant_chats c
+          ON c.tenant_id=m.tenant_id AND c.id=m.chat_id
+        WHERE m.tenant_id=%s AND m.id=%s AND c.principal_id=%s
+        AND c.updated_at>clock_timestamp()-interval '{WINDOW}'""",
+        (tenant, message_id, principal),
+    ).fetchone()
+    if row is None:
+        raise AppError("not_found", "Message unavailable.", 404)
+    return row
+
+
 def insert_message(conn, tenant, chat_id, role, body, command_id=None):
     """Append a message; the caller holds the chat row lock, which orders ``seq``."""
     seq = conn.execute(
