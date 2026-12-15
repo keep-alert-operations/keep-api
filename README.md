@@ -34,6 +34,13 @@ private HTTPS proof process with `python -m keep.operators.proof`. See the
 TLS, read-only SQL fences, limits and required target-cluster qualification.
 This is an operation-bound helper for the API's synchronous executor.
 
+The same image also runs the assistant's review service, `python -m keep.assistant.review`
+(REV-82): a deployment of its own that signs in to PostgreSQL through the role
+`keep_assistant_review`, reads finished chats, and stores what the assistant got wrong and
+what it learned about each user. It uses the API's `KEEP_ASSISTANT_*` settings and stays
+idle without them. Build the image with `--build-arg KEEP_SERVICE_VERSION=<Git revision>`,
+so the logs and the problems page name the build.
+
 ServiceNow ticket panels (REV-65) read counts from the ticket counting service named
 by the optional secret `KEEP_TICKET_COUNT_URL`, mounted only into this API. It must
 be `https://` with a host (plain `http://` only for a loopback host in local

@@ -157,7 +157,9 @@ def selection_rules(count, can_change):
     return rules
 
 
-def system_prompt(*, actor, role, tenant, screen, now=None):
+def system_prompt(*, actor, role, tenant, screen, now=None, known=()):
+    """``known`` holds the lines about this user (``memory.prompt_lines``); there are none
+    for a user the assistant knows nothing about (REV-82, assistant 13)."""
     now = now or datetime.now(UTC)
     profile, fields = cel_fields()
     can_change = role in ("edit", "admin")
@@ -232,5 +234,6 @@ def system_prompt(*, actor, role, tenant, screen, now=None):
         "",
         "What the user is looking at (data): "
         + json.dumps(shown, separators=(",", ":"), default=str),
+        *known,
     ]
     return "\n".join(lines)

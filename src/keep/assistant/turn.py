@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import json
 import logging
+import math
 from time import monotonic
 
 import anyio
@@ -32,10 +33,17 @@ from keep.request_budget import request_budget
 from keep.shared.errors import AppError
 from keep.shared.transactions import command_result, save_result
 
-from keep.assistant import blocks, prompt, selection, store, views
+from keep.assistant import blocks, memory, prompt, selection, store, views
 from keep.assistant.providers import MODEL_CALL_SECONDS, ModelUnavailable
 from keep.assistant.runtime import MODEL_SECONDS, TOOL_CALLS, TURNS, running
-from keep.assistant.tools import ToolRefused, available, error_text, registry_names, result_text
+from keep.assistant.tools import (
+    MEMORY_TOOLS,
+    ToolRefused,
+    available,
+    error_text,
+    registry_names,
+    result_text,
+)
 
 log = logging.getLogger("keep.assistant")
 
@@ -45,6 +53,8 @@ HISTORY = 20
 PING_SECONDS = 15
 DB_SECONDS = 10
 EVENT_LIMIT = 60 * 1024
+# The turn's record of its tool calls, kept with the user message (REV-82, assistant 4).
+RECORD_LIMIT = 8 * 1024
 # A turn still marked running after this long was cut off (the process ended).
 STALE_SECONDS = TURN_SECONDS + 30
 # How the model sees a proposal Keep cancelled (REV-81; prompt rules), by reason.
@@ -137,6 +147,8 @@ class Turn:
     proposal: dict | None = None
     tool_calls: int = 0
     model_seconds: float = 0.0
+    memory: memory.Known = field(default_factory=memory.Known)
+    record: list = field(default_factory=list)  # one entry per tool call
 
     @property
     def actor_id(self):
@@ -217,6 +229,7 @@ def _history(conn, tenant, chat_id):
             result.append({"role": "user", "text": body.get("text", "")})
             continue
         text = body.get("model_text") or blocks.plain(body.get("blocks"))
+        text = "\n\n".join([part for part in (text, *memory.history_lines(body)) if part])
         proposal = proposals.get(str(row["id"]))
         if proposal is not None:
             state = views.state_of(proposal, now)
@@ -284,7 +297,47 @@ def begin(request, tenant, chat_id, body):
             screen=screen,
             history=_history(conn, tenant, chat_id),
             known=_known(conn, tenant, chat_id),
+            memory=memory.read(conn, tenant, actor["id"], body.text),
         )
+
+
+def counted(data):
+    """How many results a tool returned, when its data says so. The list routes give their
+    total as text."""
+    if not isinstance(data, dict):
+        return None
+    for name in ("total", "count", "shown"):
+        value = data.get(name)
+        if isinstance(value, str) and value.isdecimal():
+            return int(value)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return next((len(value) for value in data.values() if isinstance(value, list)), None)
+
+
+def _storable(value):
+    """What a model wrote as PostgreSQL's JSON takes it: without control characters, lone
+    surrogates and numbers that aren't one."""
+    if isinstance(value, str):
+        return blocks.clean(value)
+    if isinstance(value, dict):
+        return {blocks.clean(str(key)): _storable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    return value
+
+
+def recorded(entries):
+    """The turn's tool calls for the review service, at most ``RECORD_LIMIT``: arguments
+    are left out first, from the last call back (assistant 4)."""
+    record = [_storable(entry) for entry in entries]
+    for entry in reversed(record):
+        if len(json.dumps(record, default=str).encode()) <= RECORD_LIMIT:
+            break
+        entry.pop("arguments", None)
+    return record
 
 
 def fitted(steps, content):
@@ -306,8 +359,12 @@ def finish(turn, *, text=None, error=None, outcome):
         store.chat(conn, turn.tenant_id, actor["id"], turn.chat_id, lock=True)
         reply = proposal = None
         replaced = []
+        # A failed or stopped turn saves nothing about the user (REV-82, assistant 13).
+        receipts, undo, remembered = memory.save(
+            conn, turn, answered=text is not None and error is None
+        )
         if text is not None or turn.steps:
-            content = blocks.text_blocks(text, turn.known) if text else []
+            content = receipts + (blocks.text_blocks(text, turn.known) if text else [])
             reply = store.insert_message(
                 conn,
                 turn.tenant_id,
@@ -318,6 +375,8 @@ def finish(turn, *, text=None, error=None, outcome):
                     "blocks": fitted(turn.steps, content + turn.blocks),
                     "refs": sorted(list(ref) for ref in turn.new_refs),
                     "model_text": blocks.clean(text) if text else "",
+                    # On the server only: what Undo puts back.
+                    **({"memory": undo} if undo else {}),
                 },
                 turn.command_id,
             )
@@ -361,14 +420,27 @@ def finish(turn, *, text=None, error=None, outcome):
         if replaced:
             # Kept with the turn, so a retried message replays them (proposal event).
             body["turn"]["replaced_proposal_ids"] = replaced
+        if turn.record:
+            # On the server only: no route or event returns it (assistant 4).
+            body["turn"]["tools"] = recorded(turn.record)
         store.update_body(conn, turn.tenant_id, turn.chat_id, turn.user_message["id"], body)
         store.touch(conn, turn.tenant_id, turn.chat_id)
         now = store.now(conn)
-        return (
+        result = (
             views.message(reply) if reply else None,
             views.proposal(proposal, now) if proposal else None,
             replaced,
         )
+    memory.record(remembered)
+    return result
+
+
+def invalid_text(tool, error):
+    """What was wrong with the arguments: the fields, and for the memory tools, whose
+    fields depend on each other, the rule that was broken."""
+    paths = sorted({".".join(map(str, e["loc"])) or "arguments" for e in error.errors()})
+    rules = [e["msg"].removeprefix("Value error, ") for e in error.errors() if not e["loc"]]
+    return ", ".join(paths) + (f" ({'; '.join(rules)})" if tool.kind == "memory" and rules else "")
 
 
 def run_tool(tool, turn, args):
@@ -391,25 +463,62 @@ class Runner:
         self.turn.steps = [s for s in self.turn.steps if s["id"] != step["id"]] + [dict(step)]
         await self.put(event("step", step))
 
+    async def asked(self, name, request, deadline):
+        """Why the user didn't ask to remember or forget, or None when they did: the call
+        quotes their message, and one small model call that sees only that message agrees
+        (assistant 13)."""
+        known = self.turn.memory
+        if not memory.quoted(self.turn, request):
+            return memory.NOT_QUOTED
+        if known.verdict is None:
+            known.verdict = {}
+            messages = memory.check_messages(self.turn.user_message["body"]["text"])
+            limit = min(deadline, monotonic() + memory.CHECK_SECONDS)
+            try:
+                reply = await self.model(memory.CHECK_PROMPT, messages, [memory.VERDICT], limit)
+            except TurnFailed:
+                if monotonic() >= deadline:
+                    raise
+            else:
+                known.verdict = memory.verdict(reply) or {}
+        if not known.verdict:
+            return memory.NOT_CHECKED
+        return None if known.verdict[name] else memory.NOT_ASKED
+
     async def call(self, tools, call, deadline):
         turn = self.turn
         TOOL_CALLS.labels(call.name if call.name in self.names else "refused").inc()
+        entry = {"tool": str(call.name)[:64]}
+        if call.name not in MEMORY_TOOLS:
+            entry["arguments"] = call.arguments
+        turn.record.append(entry)
+
+        def error(message):
+            # What a memory tool says after its first sentence can name what is known about
+            # the user, and Clear everything doesn't reach the record.
+            kept = message.split(". ")[0] if call.name in MEMORY_TOOLS else message
+            entry["error"] = kept[:200]
+            return error_text(call.name, message)
+
         tool = tools.get(call.name)
         if tool is None:
-            return error_text(call.name, "This tool doesn't exist or isn't available to this user.")
+            return error("This tool doesn't exist or isn't available to this user.")
         if tool.kind == "propose" and turn.proposal is not None:
-            return error_text(call.name, "A change was already prepared in this message.")
+            return error("A change was already prepared in this message.")
         arguments = call.arguments
         if tool.kind == "propose" and selection.asked(arguments):
             selected = selection.of(turn.screen)
             if not selected:
-                return error_text(call.name, selection.NOTHING_SELECTED)
+                return error(selection.NOTHING_SELECTED)
             arguments = selection.fill(arguments, selected)
         try:
             args = tool.Args.model_validate(arguments)
-        except ValidationError as error:
-            paths = sorted({".".join(map(str, e["loc"])) or "arguments" for e in error.errors()})
-            return error_text(call.name, "Invalid arguments: " + ", ".join(paths))
+        except ValidationError as invalid:
+            return error("Invalid arguments: " + invalid_text(tool, invalid))
+        if tool.kind == "memory":
+            refused = await self.asked(tool.name, args.request, deadline)
+            if refused:
+                return error(refused)
         step = None
         if tool.label:
             step = {"id": f"step-{len(turn.steps) + 1}", "state": "running", "label": tool.label}
@@ -423,21 +532,23 @@ class Runner:
                 raise TimeoutError
             outcome = await asyncio.wait_for(asyncio.to_thread(run_tool, tool, turn, args), left)
         except TimeoutError:
+            entry["error"] = "assistant_timeout"
             if step:
                 await self.step({**step, "state": "failed"})
             raise TurnFailed("assistant_timeout") from None
-        except (ToolRefused, AppError, CELValidationError, CELUnavailableError) as error:
+        except (ToolRefused, AppError, CELValidationError, CELUnavailableError) as failure:
             if step:
                 await self.step({**step, "state": "failed"})
-            if isinstance(error, ToolRefused):
-                message = str(error)
-            elif isinstance(error, AppError):
-                message = f"{error.code}: {error.message}"
-            elif isinstance(error, CELValidationError):
+            if isinstance(failure, ToolRefused):
+                message = str(failure)
+            elif isinstance(failure, AppError):
+                message = f"{failure.code}: {failure.message}"
+            elif isinstance(failure, CELValidationError):
                 message = "invalid_cel: The CEL expression is invalid."
             else:
                 message = "cel_unavailable: CEL checking is unavailable right now."
-            return error_text(call.name, message)
+            return error(message)
+        entry["results"] = counted(outcome.data)
         if step:
             await self.step({**step, "state": "done"})
         refs = {(kind, str(identifier)) for kind, identifier in outcome.refs}
@@ -475,10 +586,17 @@ class Runner:
         deadline = started + TURN_SECONDS
         outcome, error, storing = "failed", None, None
         try:
-            tools = available(turn.request, turn.role)
+            knew = memory.step(turn.memory)
+            if knew:
+                await self.step(knew)
+            tools = {**available(turn.request, turn.role), **memory.tools(turn.memory)}
             specs = [tool.spec() for tool in tools.values()]
             system = prompt.system_prompt(
-                actor=turn.actor, role=turn.role, tenant=turn.tenant, screen=turn.screen
+                actor=turn.actor,
+                role=turn.role,
+                tenant=turn.tenant,
+                screen=turn.screen,
+                known=memory.prompt_lines(turn.memory),
             )
             messages = list(turn.history)
             # The answer is the last text the model wrote in this turn: a model can
@@ -501,8 +619,9 @@ class Runner:
                     messages.append(
                         {"role": "tool", "id": call.id, "name": call.name, "content": content}
                     )
-            if not answer:
-                # No text in the whole turn is a malformed answer (assistant 10).
+            if not answer and not turn.memory.changes:
+                # No text in the whole turn is a malformed answer (assistant 10), unless
+                # a receipt is the answer (assistant 4).
                 raise TurnFailed("assistant_model_unavailable")
             outcome = "proposed" if turn.proposal is not None else "answered"
             # Shielded: its thread commits even if the client leaves meanwhile.

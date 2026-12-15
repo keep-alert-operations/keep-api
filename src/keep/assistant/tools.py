@@ -63,7 +63,7 @@ class Outcome:
 @dataclass(frozen=True)
 class Tool:
     name: str
-    kind: str  # read, display or propose
+    kind: str  # read, display, propose or memory
     description: str
     Args: type[ToolArgs]
     run: Callable
@@ -1204,9 +1204,14 @@ def available(request, role):
     return {tool.name: tool for tool in tools}
 
 
+# What the assistant knows about the user (REV-82); built per turn by
+# ``keep.assistant.memory``.
+MEMORY_TOOLS = ("remember", "forget", "use_habit")
+
+
 def registry_names():
     """Every tool name that can exist, for the closed metric label and the allow-list."""
-    return sorted(set(TOOLS) | set(proposable()))
+    return sorted(set(TOOLS) | set(proposable()) | set(MEMORY_TOOLS))
 
 
 def _json(value):
