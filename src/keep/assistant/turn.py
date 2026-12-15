@@ -470,14 +470,14 @@ class Runner:
 
     async def asked(self, name, request, deadline):
         """Why the user didn't ask to remember or forget, or None when they did: the call
-        quotes their message, and one small model call that sees only that message agrees
-        (assistant 13)."""
+        quotes their message, and one small model call that sees only that message and the
+        user's notes agrees (assistant 13)."""
         known = self.turn.memory
         if not memory.quoted(self.turn, request):
             return memory.NOT_QUOTED
         if known.verdict is None:
             known.verdict = {}
-            messages = memory.check_messages(memory.said(self.turn))
+            messages = memory.check_messages(memory.said(self.turn), known)
             limit = min(deadline, monotonic() + memory.CHECK_SECONDS)
             try:
                 reply = await self.model(memory.CHECK_PROMPT, messages, [memory.VERDICT], limit)

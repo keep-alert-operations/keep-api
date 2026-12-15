@@ -529,6 +529,66 @@ def test_names_are_the_users_or_ones_they_saw_and_pointed_at(
         assert "remember these" in last_result(fake)["error"]
 
 
+def test_names_with_a_name_of_their_own_are_a_word(memory, scripted, monkeypatch):  # noqa: F811
+    """Requirements: REV-83; assistant 13; plan A4."""
+    message = "Remember payments-api and ledger-db as my services"
+    names = ["payments-api", "ledger-db"]
+    _, fake, asked = ask(
+        message,
+        [
+            remember(message, what="objects", names=names),
+            verdict(remember=True, called="my services"),
+            remember(message, what="word", word="my services", names=names),
+            text(""),
+        ],
+        monkeypatch=monkeypatch,
+    )
+    assert asked.memory.changes == {
+        ("words", "my services"): {"term": "my services", "kind": "names", "names": names}
+    }
+    # Names that can't be saved at all are refused for that first.
+    _, fake, _ = ask(
+        message,
+        [
+            remember(message, what="objects", names=["refund-worker"]),
+            verdict(remember=True, called="my services"),
+            text(""),
+        ],
+        monkeypatch=monkeypatch,
+    )
+    assert "remember these" in last_result(fake)["error"]
+    # A name that the message doesn't hold decides nothing.
+    _, _, asked = ask(
+        message,
+        [
+            remember(message, what="objects", names=names),
+            verdict(remember=True, called="our databases"),
+            text(""),
+        ],
+        monkeypatch=monkeypatch,
+    )
+    assert list(asked.memory.changes) == [("usual", "objects")]
+
+
+def test_what_the_assistant_cannot_do_later_is_no_note(memory, scripted, monkeypatch):  # noqa: F811
+    """Requirements: REV-83; assistant 13; plan A5. The rest of the message still counts."""
+    later = "check the disks every Friday"
+    message = f"Remember to {later} and call me Sam"
+    _, fake, asked = ask(
+        message,
+        [
+            calls(
+                ("remember", {"request": message, "what": "note", "note": later}),
+                ("remember", {"request": message, "what": "note", "note": "call me Sam"}),
+            ),
+            verdict(remember=True, later=later),
+            text(""),
+        ],
+        monkeypatch=monkeypatch,
+    )
+    assert list(asked.memory.changes.values()) == [{"note": "call me Sam"}]
+
+
 def test_what_earlier_replies_showed_is_their_text_and_result_titles():
     """Requirements: REV-83; assistant 13; plan A4. A step or a receipt is neither."""
     shown = known_user.shown(
@@ -638,7 +698,7 @@ def test_a_note_is_forgotten_by_its_words(memory, scripted, monkeypatch):  # noq
     """Requirements: REV-83; assistant 13."""
     sam = row(what="note", note="call me Sam")
     message = "Stop calling me Sam"
-    _, _, asked = ask(
+    _, fake, asked = ask(
         message,
         [
             calls(("forget", {"request": message, "what": "note", "note": "Call me Sam"})),
@@ -649,6 +709,9 @@ def test_a_note_is_forgotten_by_its_words(memory, scripted, monkeypatch):  # noq
         monkeypatch=monkeypatch,
     )
     assert asked.memory.changes == {("notes", sam["key"]): None}
+    # The check reads the note too: without it, "stop calling me" asks to forget nothing.
+    checked = fake.requests[1][2]["messages"][0]["content"][-1]["text"]
+    assert message in checked and "call me Sam" in checked
 
 
 # The tool record (assistant 4) ----------------------------------------------------------
