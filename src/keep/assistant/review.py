@@ -182,8 +182,9 @@ def _questions_first(rows):
 
 
 def _spoken(conn, tenant, principal, first):
-    """The user's own messages from their last chats in the tenant, by chat."""
-    return conn.execute(
+    """The user's own messages from their last chats in the tenant, by chat. One sent with
+    a suggested reply counts as its button's label: the user has read nothing else of it."""
+    rows = conn.execute(
         f"""WITH spoken AS (
           SELECT m.chat_id,m.seq,m.created_at,m.body->>'text' AS text,c.updated_at
           FROM assistant_messages m JOIN assistant_chats c
@@ -202,6 +203,13 @@ def _spoken(conn, tenant, principal, first):
         ORDER BY min(created_at) OVER (PARTITION BY chat_id),chat_id,seq""",
         {"tenant": tenant, "principal": principal, "first": first},
     ).fetchall()
+    chats = {row["chat_id"] for row in rows}
+    replies = {chat: store.replies_with_buttons(conn, tenant, chat) for chat in chats}
+    for row in rows:
+        # Only buttons it could have been sent with: a later one would replace typed words.
+        before = [reply for reply in replies[row["chat_id"]] if reply["seq"] < row["seq"]]
+        row["text"] = memory.as_read(memory.offered(before), row["text"])
+    return rows
 
 
 def _names(conn, chat, every, proposals):
