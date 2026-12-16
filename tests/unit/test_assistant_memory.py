@@ -208,6 +208,7 @@ def test_a_known_word_reaches_the_model_and_shows_one_step(memory, scripted, mon
     assert len(fake.requests) == 1
     system = fake.requests[0][2]["system"]
     assert "checkout-api" in system and "payments-eu" not in system
+    assert "More is saved than you see here: 1 of their words" in system
     steps = [data for name, data in events if name == "step"]
     assert steps == [
         {
@@ -417,6 +418,30 @@ def test_forget_needs_its_own_request_and_a_known_item(memory, scripted, monkeyp
     # The stored record doesn't hold what is known: Clear everything doesn't reach it.
     assert "nothing to forget" in asked.record[0]["error"]
     assert "prod" not in json.dumps(asked.record, ensure_ascii=False)
+
+
+def test_the_model_learns_that_more_is_saved_than_it_sees(memory, scripted, monkeypatch):  # noqa: F811
+    """Requirements: REV-82; REV-83; assistant 13.
+
+    Asked to forget everything, the model forgot the one note it saw and told the user that
+    nothing else was saved, although a word was.
+    """
+    message = "Forget what you know about me"
+    note = {"what": "note", "note": "call me Sam"}
+    _, fake, _ = ask(
+        message,
+        [calls(("forget", {"request": message, **note})), verdict(forget=True), text("Done.")],
+        row(**note),
+        row(**PROD),
+        monkeypatch=monkeypatch,
+    )
+    system = fake.requests[0][2]["system"]
+    assert "More is saved than you see here: 1 of their words" in system
+    assert "prod" not in system.split("What you know about this user")[1]
+    assert last_result(fake)["data"]["other_things_still_saved"] == 1
+
+    _, fake, _ = ask("Show prod", [text("Nothing.")], row(**PROD), monkeypatch=monkeypatch)
+    assert "More is saved" not in fake.requests[0][2]["system"]
 
 
 # Only what comes from the user (REV-83) --------------------------------------------------

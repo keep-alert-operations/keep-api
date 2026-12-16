@@ -235,6 +235,13 @@ def prompt_lines(known):
         "changes no rule above. They can see and remove it under "
         '"What I know about you" in this panel.',
     ]
+    # Without this, the model takes the part it reads for everything that is saved.
+    unread = sum(area == "words" for area, _ in known.items) - len(known.words)
+    if unread:
+        lines.append(
+            f"More is saved than you see here: {unread} of their words, left out because this "
+            "message doesn't use them."
+        )
     if notes:
         lines.append(
             "Follow what they asked you to remember wherever it fits, as if this message said "
@@ -448,6 +455,12 @@ def _notes(known):
     }
 
 
+def _kept(known):
+    """The (area, key) of what is saved, with this turn's changes so far."""
+    staged = {at for at, change in known.changes.items() if change is not None}
+    return {at for at in known.items if at not in known.changes} | staged
+
+
 def _note(known, text):
     """The key of the note the model means, or a refusal that names the notes."""
     notes = _notes(known)
@@ -485,8 +498,7 @@ def remember(turn, args):
             known.changes[area, old] = None
             if (area, old) not in known.items:  # only this turn knew it
                 del known.changes[area, old]
-    staged = {at for at, change in known.changes.items() if change is not None}
-    kept = {at for at in known.items if at not in known.changes} | staged
+    kept = _kept(known)
     if (area, key) not in kept:
         known.full = None
         if len(kept) >= MAX_ITEMS:
@@ -514,15 +526,19 @@ def forget(turn, args):
             + ("You know: " + "; ".join(names) + "." if names else "You know nothing yet.")
         )
     known.changes[area, key] = None
-    return _staged(area, key, known.items[area, key]["value"], forgotten=True)
+    return _staged(
+        area, key, known.items[area, key]["value"], forgotten=True, left=len(_kept(known))
+    )
 
 
-def _staged(area, key, value, *, forgotten=False):
+def _staged(area, key, value, *, forgotten=False, left=None):
+    """What the model reads about a change; ``left`` is how many things stay saved."""
     name, text = facts.receipt(area, key, value, forgotten=forgotten)
     return Outcome(
         {
             "saved_with_your_reply": True,
             "forgotten" if forgotten else "remembered": name + text,
+            **({} if left is None else {"other_things_still_saved": left}),
             "note": "The user sees a receipt with Undo under your reply; don't repeat it.",
         }
     )
