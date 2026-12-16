@@ -96,7 +96,7 @@ def messages(conn, tenant, chat_id, *, last=None):
 def replies_with_buttons(conn, tenant, chat_id):
     """Every reply of the chat that offered a message to send, however long ago."""
     return conn.execute(
-        "SELECT role,body FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s"
+        "SELECT seq,role,body FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s"
         """ AND body @> '{"blocks":[{"kind":"actions","items":[{"kind":"reply"}]}]}'"""
         " ORDER BY seq",
         (tenant, chat_id),

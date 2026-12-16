@@ -358,10 +358,14 @@ def offered(rows):
     }
 
 
+def as_read(buttons, text):
+    """A sent text as its sender knows it: the label, when one of ``offered`` sent it."""
+    return buttons.get(_plain(text), text)
+
+
 def said(turn, text=None):
     """What the user said with a message, the current one by default."""
-    text = turn.user_message["body"]["text"] if text is None else text
-    return turn.offered.get(_plain(text), text)
+    return as_read(turn.offered, turn.user_message["body"]["text"] if text is None else text)
 
 
 def own_words(turn):
