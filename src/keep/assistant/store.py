@@ -1,11 +1,11 @@
-"""Chats, messages and proposals in PostgreSQL (REV-79, assistant 5 and 9).
+"""Chats, messages and proposals in PostgreSQL (REV-79, REV-84; assistant 5 and 9).
 
 Every function runs inside a unit the caller opened with ``authorize``, so row-level
 security already limits rows to the tenant. Chats belong to one user: every query
 here also filters by the chat's ``principal_id``. A chat whose last activity
 (``updated_at``) is more than 30 days old is hidden at read time, whether or not the
-operating team has deleted it yet (SC 19). Keep never deletes chats, messages or
-proposals; the team's retention role does.
+operating team has deleted it yet (SC 19). Keep deletes a chat only when its user does
+(``delete_chat``); the team's retention role deletes the old ones.
 """
 
 from __future__ import annotations
@@ -24,6 +24,11 @@ NEW_CHAT = "New chat"
 TITLE_LENGTH = 60
 
 CHAT_NOT_FOUND = ("not_found", "Chat unavailable.", 404)
+CHANGE_RUNNING = (
+    "assistant_change_running",
+    "A change from this chat is still being applied. Delete the chat when it has finished.",
+    409,
+)
 PROPOSAL_NOT_FOUND = ("not_found", "Proposal unavailable.", 404)
 
 
@@ -64,6 +69,37 @@ def create_chat(conn, tenant, principal):
         VALUES(%s,%s,%s,%s,clock_timestamp(),clock_timestamp()) RETURNING *""",
         (uuid4(), tenant, principal, NEW_CHAT),
     ).fetchone()
+
+
+def rename_chat(conn, tenant, principal, chat_id, title):
+    """Name a chat. Not activity: ``updated_at`` orders the list, ends the 30 days and
+    times the review."""
+    chat(conn, tenant, principal, chat_id, lock=True)
+    conn.execute(
+        "UPDATE assistant_chats SET title=%s WHERE tenant_id=%s AND id=%s",
+        (title, tenant, chat_id),
+    )
+
+
+def delete_chat(conn, tenant, principal, chat_id):
+    """Delete a chat with its messages, proposals and review mark, which cascade.
+
+    Locked in the order of a turn: the chat, then its proposals. An approve locks only its
+    proposal, so one that came first is waited for and refuses the delete, because it still
+    stores its results there; one that comes later finds no proposal.
+    """
+    chat(conn, tenant, principal, chat_id, lock=True)
+    states = conn.execute(
+        "SELECT state FROM assistant_proposals WHERE tenant_id=%s AND chat_id=%s"
+        " ORDER BY id FOR UPDATE",
+        (tenant, chat_id),
+    ).fetchall()
+    if any(row["state"] == "approving" for row in states):
+        raise AppError(*CHANGE_RUNNING)
+    conn.execute(
+        "DELETE FROM assistant_chats WHERE tenant_id=%s AND id=%s AND principal_id=%s",
+        (tenant, chat_id, principal),
+    )
 
 
 def touch(conn, tenant, chat_id, title=None):

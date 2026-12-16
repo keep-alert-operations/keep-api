@@ -1,4 +1,4 @@
-"""The assistant's HTTP routes (REV-79, assistant 5).
+"""The assistant's HTTP routes (REV-79, REV-84; assistant 5).
 
 Under ``/api/tenants/{tenant_id}/assistant``. Every POST is a mutation (session,
 same-origin ``Origin``, ``X-CSRF-Token``) with a ``command_id`` and a receipt scoped
@@ -21,7 +21,7 @@ from keep.serialization import wire
 from keep.shared.errors import AppError
 from keep.shared.transactions import command_result, save_result
 
-from keep.assistant import approval, memory, store, turn, views
+from keep.assistant import approval, facts, memory, store, turn, views
 from keep.assistant.selection import SelectedAlertIds
 from keep.live import BoundedStream
 
@@ -53,6 +53,18 @@ def _uuid(value):
 class CommandBody(StrictModel):
     command_id: str
     _command = field_validator("command_id")(uuid_string)
+
+
+class RenameChatBody(CommandBody):
+    title: Annotated[str, Field(max_length=1000)]
+
+    @field_validator("title")
+    @classmethod
+    def named(cls, value):
+        value = facts.line(value)
+        if not 1 <= len(value) <= store.TITLE_LENGTH:
+            raise ValueError(f"A chat name has 1 to {store.TITLE_LENGTH} characters")
+        return value
 
 
 class Feed(StrictModel):
@@ -164,6 +176,40 @@ def read_chat(tenant_id: str, chat_id: str, request: Request):
             },
             "meta": {},
         }
+
+
+# The user names and deletes their own chats (REV-84, assistant 9). Receipts hold the ID
+# and the outcome only, never the name.
+
+
+def _chat_command(request, tenant, chat_id, operation, outcome, body, run):
+    enabled(request)
+    with request.app.state.db.transaction() as conn:
+        actor, _, _ = authorize(conn, request, tenant, mutation=True)
+        key = f"{tenant}:{actor['id']}:assistant-chat-{operation}"
+        payload = {"target": chat_id, **body.model_dump()}
+        stored, fingerprint = command_result(conn, key, body.command_id, payload)
+        if stored is not None:
+            return stored
+        run(conn, actor["id"])
+        data = {"id": chat_id, "state": outcome}
+        return save_result(conn, key, body.command_id, fingerprint, {"data": data, "meta": {}})
+
+
+@router.post("/chats/{chat_id}/rename")
+def rename_chat(tenant_id: str, chat_id: str, body: RenameChatBody, request: Request):
+    def run(conn, principal):
+        store.rename_chat(conn, tenant_id, principal, chat_id, body.title)
+
+    return _chat_command(request, tenant_id, chat_id, "rename", "renamed", body, run)
+
+
+@router.post("/chats/{chat_id}/delete")
+def delete_chat(tenant_id: str, chat_id: str, body: CommandBody, request: Request):
+    def run(conn, principal):
+        store.delete_chat(conn, tenant_id, principal, chat_id)
+
+    return _chat_command(request, tenant_id, chat_id, "delete", "deleted", body, run)
 
 
 def _stream(events, on_close=None):
