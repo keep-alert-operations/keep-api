@@ -1408,6 +1408,27 @@ def test_prompt_says_a_new_message_cancels_the_waiting_change():
     assert "Keep cancels the change" not in prompt_for("view")
 
 
+@pytest.mark.parametrize("role", ["view", "edit"])
+def test_prompt_says_where_users_rename_and_delete_their_chats(role):
+    """Requirements: REV-84; assistant 1, 2 and 5 (no tool does either, any role may).
+
+    A chat has no page, so "the object's own page" sent people nowhere, and a viewer
+    would hear that a change needs edit access.
+    """
+    from keep.assistant.prompt import system_prompt
+
+    text = system_prompt(
+        actor={"display_name": "Dana", "id": str(uuid4())},
+        role=role,
+        tenant={"name": "Payments", "kind": "specific"},
+        screen={},
+    )
+    (rule,) = [line for line in text.split("\n") if line.startswith("- You can't delete")]
+    assert "rename a chat" in rule
+    assert 'for a chat, its ⋯ menu under "Your chats" in this panel' in rule
+    assert ("their own chats needs no such access" in text) is (role == "view")
+
+
 def test_prompt_says_which_field_is_keeps_status():
     """Requirements: REV-79; assistant 4 (read tools and filters).
 

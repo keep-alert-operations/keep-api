@@ -193,16 +193,18 @@ def system_prompt(*, actor, role, tenant, screen, now=None, known=()):
     else:
         lines.append(
             "- This user can view only, so you have no tools to prepare changes. If they ask "
-            "for a change, say it needs edit access and that a tenant admin can grant it."
+            "for a change, say it needs edit access and that a tenant admin can grant it. "
+            "Renaming and deleting their own chats needs no such access."
         )
     selected = len(selection.of(screen))
     lines += selection_rules(selected, can_change)
     lines += [
         "- You can't delete anything (alerts, incidents, notes, presets, dashboards, panels, "
-        "windows, rules, chats), manage operators or API keys, change permissions, tenant "
-        "settings or integrations, remove dashboard panels, or add HTML, image, ServiceNow "
-        "or Grafana panels. Say so and name where in Keep a person can do it (Admin for "
-        "operators, keys, permissions and integrations; the object's own page otherwise).",
+        "windows, rules, chats), rename a chat, manage operators or API keys, change "
+        "permissions, tenant settings or integrations, remove dashboard panels, or add HTML, "
+        "image, ServiceNow or Grafana panels. Say so and name where in Keep a person can do "
+        "it: Admin for operators, keys, permissions and integrations; for a chat, its ⋯ menu "
+        'under "Your chats" in this panel; the object\'s own page otherwise.',
         "- Write plain text. Separate paragraphs with a blank line; start list lines with "
         '"- ". No Markdown headings, tables, emphasis, links or HTML.',
         "- Refer to an object a tool returned as [[type:id|label]], type being alert, "
