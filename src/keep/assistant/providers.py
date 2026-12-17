@@ -89,7 +89,9 @@ def http_client(endpoint, transport=None):
         follow_redirects=False,
         trust_env=False,
         verify=verification(endpoint.ca_file),
-        limits=httpx2.Limits(max_connections=8, max_keepalive_connections=8),
+        # Two for each turn the process runs at once: the answer and, beside a chat's
+        # first one, its name.
+        limits=httpx2.Limits(max_connections=16, max_keepalive_connections=8),
         headers={"User-Agent": "keep-api"},
     )
 

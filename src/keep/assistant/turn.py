@@ -8,9 +8,10 @@ away the turn is cancelled and whatever finished is kept.
 
 The stream sends ``turn`` (the stored user message), ``step`` events as tools run,
 then ``message`` (the stored reply), ``proposal`` when the reply prepared a change,
-``error`` when the turn failed, and ``done``; ``: ping`` every 15 seconds. A message
-retried with the same ``command_id`` replays the stored turn as the same events
-without calling the model.
+``error`` when the turn failed, and ``done``; ``: ping`` every 15 seconds. ``chat`` comes
+once the assistant has named a new chat, at any point before ``done``. A message retried
+with the same ``command_id`` replays the stored turn as the same events, without ``chat``
+and without calling the model.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from keep.request_budget import request_budget
 from keep.shared.errors import AppError
 from keep.shared.transactions import command_result, save_result
 
-from keep.assistant import blocks, memory, prompt, selection, store, views
+from keep.assistant import blocks, chat_name, memory, prompt, selection, store, views
 from keep.assistant.providers import MODEL_CALL_SECONDS, ModelUnavailable
 from keep.assistant.runtime import MODEL_SECONDS, TOOL_CALLS, TURNS, running
 from keep.assistant.tools import (
@@ -151,6 +152,8 @@ class Turn:
     model_seconds: float = 0.0
     memory: memory.Known = field(default_factory=memory.Known)
     record: list = field(default_factory=list)  # one entry per tool call
+    # What the chat is called after its first message, until the assistant names it.
+    given_name: str | None = None
 
     @property
     def actor_id(self):
@@ -303,6 +306,7 @@ def begin(request, tenant, chat_id, body):
             shown=memory.shown(rows),
             offered=memory.offered(store.replies_with_buttons(conn, tenant, chat_id)),
             memory=memory.read(conn, tenant, actor["id"], body.text),
+            given_name=title,
         )
 
 
@@ -438,6 +442,14 @@ def finish(turn, *, text=None, error=None, outcome):
         )
     memory.record(remembered)
     return result
+
+
+def save_name(turn, name):
+    with request_budget(DB_SECONDS), turn.request.app.state.db.transaction() as conn:
+        actor, _, _ = authorize(conn, turn.request, turn.tenant_id)
+        return store.name_chat(
+            conn, turn.tenant_id, actor["id"], turn.chat_id, turn.given_name, name
+        )
 
 
 def invalid_text(tool, error):
@@ -585,7 +597,40 @@ class Runner:
             self.turn.model_seconds += spent
             MODEL_SECONDS.labels(self.assistant.provider).observe(spent)
 
+    async def name_chat(self):
+        """Name a new chat while its first message is answered (assistant 9). Whatever goes
+        wrong, the answer is unaffected and the chat keeps the message as its name."""
+        turn = self.turn
+        body = turn.user_message["body"]
+        asked = chat_name.messages(
+            body["text"], body["context_label"], len(selection.of(turn.screen))
+        )
+        try:
+            reply = await self.model(
+                chat_name.PROMPT, asked, [chat_name.TOOL], monotonic() + chat_name.SECONDS
+            )
+            name = chat_name.name(reply)
+            if name is None:
+                log.warning("A chat kept its first message as its name: the model gave none")
+            elif await asyncio.to_thread(save_name, turn, name):
+                await self.put(event("chat", {"title": name}))
+        except Exception as failure:
+            reason = failure.code if isinstance(failure, TurnFailed) else type(failure).__name__
+            log.warning("A chat kept its first message as its name: %s", reason)
+
     async def run(self):
+        naming = asyncio.create_task(self.name_chat()) if self.turn.given_name else None
+        try:
+            await self.answer()
+            if naming is not None:
+                await naming
+        finally:
+            if naming is not None:
+                naming.cancel()  # nothing runs after the request
+        await self.put(event("done", {}))
+        await self.put(END)
+
+    async def answer(self):
         turn = self.turn
         started = monotonic()
         deadline = started + TURN_SECONDS
@@ -677,8 +722,6 @@ class Runner:
                 model_seconds=round(turn.model_seconds, 3),
                 duration=round(monotonic() - started, 3),
             )
-        await self.put(event("done", {}))
-        await self.put(END)
 
 
 class TurnStream:

@@ -1,4 +1,4 @@
-"""Requirements: REV-79; assistant 4, 5, 10, 11 and 12.
+"""Requirements: REV-79, REV-84; assistant 4, 5, 9, 10, 11 and 12.
 
 The assistant's turn loop, providers, admission and stream without a database: the
 store is in memory and tools are scripted, the model is a local fake endpoint that
@@ -60,6 +60,7 @@ class MemoryStore:
         self.messages, self.proposals, self.turn_states = [], [], []
         self.bodies = {}  # the user message's body by id, as finish leaves it
         self.wrote_again = False  # whether a later user message exists (REV-81)
+        self.named = []  # (the name replaced, the new one)
 
     def now(self, conn):
         return NOW
@@ -120,6 +121,10 @@ class MemoryStore:
 
     def touch(self, conn, tenant, chat_id, title=None):
         pass
+
+    def name_chat(self, conn, tenant, principal, chat_id, given, title):
+        self.named.append((given, title))
+        return True
 
     def stored(self):
         """What was stored, without generated ids and times."""
@@ -385,6 +390,61 @@ def test_turn_without_tools_answers_and_stream_events_have_the_spec_shapes(memor
     assert [b["kind"] for b in message["blocks"]] == ["paragraph", "paragraph"]
     assert dict(events)["done"] == {}
     assert "proposal" not in names and "error" not in names
+
+
+def run_first(provider, naming, **fields):
+    """A chat's first turn, answered with "Two."; ``fields`` change the turn."""
+    request = FakeRequest()
+
+    async def go():
+        with FakeModel([text("Two.")], naming) as fake:
+            first = new_turn(request)
+            first.given_name = SECRET_TEXT
+            for key, value in fields.items():
+                setattr(first, key, value)
+            events, _ = await run_stream(request, first, client_for(provider, fake))
+            return events, fake
+
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("provider", sorted(ASSISTANT_PROVIDERS))
+def test_first_message_gets_the_chat_a_name_from_the_model(memory, scripted, provider):
+    """Requirements: REV-84; assistant 4, 5 and 9. The call reads the message and the
+    screen's label, and no tenant, user or alert IDs."""
+    naming = calls(("name_chat", {"name": " “Disk alerts\non db-14”. "}))
+    screen = {"section": "alerts", "selected_alert_ids": ALERTS}
+    events, fake = run_first(provider, naming, screen=screen)
+    assert memory.named == [(SECRET_TEXT, "Disk alerts on db-14")]
+    assert dict(events)["chat"] == {"title": "Disk alerts on db-14"}
+    assert events[-1][0] == "done" and "message" in dict(events)
+    (asked,) = fake.named
+    seen = json.dumps(asked)
+    assert SECRET_TEXT in seen and "Alerts feed, 4 selected alerts" in seen
+    assert not [part for part in (ME, "Dana", "Payments", *ALERTS) if part in seen]
+
+
+@pytest.mark.parametrize(
+    "naming",
+    [
+        refuse(503),
+        malformed(),
+        text("Disk alerts on db-14"),
+        calls(("name_chat", {"name": " “” "})),
+        calls(("name_chat", {"title": "Disk alerts"})),
+        slow(3, calls(("name_chat", {"name": "Too late"}))),
+    ],
+    ids=["refused", "malformed", "no-call", "empty", "other-field", "slow"],
+)
+def test_chat_keeps_its_first_message_as_name_when_the_model_gives_none(
+    memory, scripted, monkeypatch, naming
+):
+    """Requirements: REV-84; assistant 9 and 10. The answer arrives as without the call."""
+    monkeypatch.setattr(turn.chat_name, "SECONDS", 1)
+    events, fake = run_first("openai", naming)
+    assert [name for name, _ in events if name != "ping"] == ["turn", "message", "done"]
+    assert len(fake.named) == 1 and memory.named == []
+    assert memory.turn_states[-1]["state"] == "done"
 
 
 def test_oversized_proposal_event_is_truncated():
