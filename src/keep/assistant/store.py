@@ -81,6 +81,18 @@ def rename_chat(conn, tenant, principal, chat_id, title):
     )
 
 
+def name_chat(conn, tenant, principal, chat_id, given, title):
+    """Put the assistant's name in place of ``given``, the first message; whether it did.
+    A chat its user renamed or deleted meanwhile is left alone. Not activity either."""
+    return bool(
+        conn.execute(
+            "UPDATE assistant_chats SET title=%s WHERE tenant_id=%s AND id=%s"
+            " AND principal_id=%s AND title=%s",
+            (title, tenant, chat_id, principal, given),
+        ).rowcount
+    )
+
+
 def delete_chat(conn, tenant, principal, chat_id):
     """Delete a chat with its messages, proposals and review mark, which cascade.
 

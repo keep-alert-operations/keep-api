@@ -10,7 +10,9 @@ entry is one reply, used in order whichever API asks.
 - ``slow(seconds, reply)``: wait, then answer with ``reply``.
 - ``malformed()``: a 200 answer that is not the API's shape.
 
-Requests received are kept in ``requests`` as ``(path, headers, json)``.
+The call that names a chat runs beside the answer, so it never takes from the script:
+``naming`` is its reply. Requests received are kept in ``requests`` as ``(path, headers,
+json)``, and the ones that name a chat in ``named``.
 """
 
 from __future__ import annotations
@@ -102,9 +104,9 @@ def _anthropic(reply, model):
 class FakeModel:
     """Start with ``with FakeModel(script) as fake:``; ``fake.url`` is its base address."""
 
-    def __init__(self, script=()):
-        self.script = list(script)
-        self.requests = []
+    def __init__(self, script=(), naming=None):
+        self.script, self.naming = list(script), naming or text("")
+        self.requests, self.named = [], []
         self.lock = threading.Lock()
         fake = self
 
@@ -116,8 +118,12 @@ class FakeModel:
                 length = int(self.headers.get("content-length") or 0)
                 body = json.loads(self.rfile.read(length) or b"{}")
                 with fake.lock:
-                    fake.requests.append((self.path, dict(self.headers), body))
-                    reply = fake.script.pop(0) if fake.script else text("Done.")
+                    if '"name_chat"' in json.dumps(body.get("tools")):
+                        fake.named.append(body)
+                        reply = fake.naming
+                    else:
+                        fake.requests.append((self.path, dict(self.headers), body))
+                        reply = fake.script.pop(0) if fake.script else text("Done.")
                 if reply.get("delay"):
                     time.sleep(reply["delay"])
                 if reply.get("hold") is not None:

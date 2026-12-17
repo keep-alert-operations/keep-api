@@ -54,7 +54,7 @@ FIELDS = {
     "language": ("language",),
     "note": ("note", "replaces"),
 }
-_QUOTES = "\"'`“”„‘’«»"
+QUOTES = "\"'`“”„‘’«»"
 
 
 def line(text):
@@ -64,7 +64,7 @@ def line(text):
 
 def word_key(word):
     """How a word or phrase is compared: without case, extra spaces and quotes."""
-    return line(word).strip(_QUOTES + " ").casefold()
+    return line(word).strip(QUOTES + " ").casefold()
 
 
 class FactArgs(ToolArgs):
@@ -155,7 +155,7 @@ def fact(args):
     if args.what == "note":
         return "notes", uuid4().hex, {"note": line(args.note)}
     if args.what == "word":
-        value = {"term": line(args.word).strip(_QUOTES + " ")}
+        value = {"term": line(args.word).strip(QUOTES + " ")}
         value.update(_names(args) if args.names else {"meaning": line(args.meaning)})
         return "words", word_key(args.word), value
     if args.what == "period":
