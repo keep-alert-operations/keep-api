@@ -34,7 +34,7 @@ from keep.assistant.providers import (
 )
 from keep.config import ASSISTANT_PROVIDERS, AssistantEndpoint, Settings
 from keep.observability.metrics import REGISTRY
-from keep.shared.errors import AppError
+from keep.shared.errors import AppError, unavailable
 
 from assistant_fake_model import FakeModel, held, malformed, refuse, slow, text, tools as calls
 
@@ -1505,3 +1505,89 @@ def test_prompt_says_which_field_is_keeps_status():
     )
     assert "status people see in Keep (Firing, Acknowledged, Resolved) is display_status" in text
     assert "Firing means firing with no owner" in text
+
+
+def test_search_breaks_every_match_down_by_alert_name(monkeypatch):
+    """Requirements: REV-79; assistant 3 (Q1: at most 20 rows to the model).
+
+    A model that read 20 rows of 65 described all of them from those rows, and joined
+    counts of different alerts when it had separate counts per field. When the rows leave
+    matches out, the result breaks every match down by alert name, each name with the
+    counts of its own alerts and owners by name.
+    """
+    from keep.search.counts import NameBreakdown, NameCount
+
+    rows = [{"id": str(uuid4()), "name": "Synthetic probe", "severity": "warning"}] * 20
+    owner = str(uuid4())
+    replica = NameCount(
+        "Replica lag",
+        45,
+        {
+            "severity": {"critical": 45},
+            "node_name": {"pay-db-1": 23, "pay-db-2": 20},
+            "application": {"payments": 45},
+            "assignee_id": {owner: 2},
+        },
+        {"node_name": 2, "assignee_id": 43},
+        {"firing": 43, "acknowledged": 2},
+        "2026-12-17T17:35:00+00:00",
+        "2026-12-17T22:00:00+00:00",
+    )
+    breakdown = {
+        "total": 65,
+        "breakdown": NameBreakdown([replica], 20),
+        "owners": {owner: "Omer Katz"},
+    }
+    asked = []
+    # The Feed gives its total as text.
+    monkeypatch.setattr(tools, "_feed", lambda *_: {"data": rows, "meta": {"total": "65"}})
+    monkeypatch.setattr(tools, "_breakdown", lambda turn, args: asked.append(args.cel) or breakdown)
+
+    result = tools.search_alerts(None, tools.SearchArgs(cel='display_status != "resolved"')).data
+
+    assert (result["total"], len(result["alerts"]), result["not_listed"]) == ("65", 20, 45)
+    assert result["all_matches"] == {
+        "names": {
+            "Replica lag": {
+                "count": 45,
+                "display_status": {"firing": 43, "acknowledged": 2},
+                "severity": {"critical": 45},
+                "node_name": {"pay-db-1": 23, "pay-db-2": 20},
+                "application": {"payments": 45},
+                "owner": {"Omer Katz": 2},
+                "other_values": {"node_name": 2, "owner": 43},
+                "oldest": "2026-12-17T17:35:00+00:00",
+                "newest": "2026-12-17T22:00:00+00:00",
+            }
+        },
+        "other_names": 20,
+    }
+    assert asked == ['display_status != "resolved"']
+
+    # No breakdown, but the rows and not_listed, when its lists may be incomplete, when
+    # the matches changed since the rows were read, or when the count fails.
+    def failed(turn, args):
+        raise unavailable("count_snapshot_changed")
+
+    for change in ({"breakdown": None}, {"total": 66}):
+        monkeypatch.setattr(tools, "_breakdown", lambda turn, args, c=change: breakdown | c)
+        result = tools.search_alerts(None, tools.SearchArgs(cel="true")).data
+        assert (len(result["alerts"]), result["not_listed"], "all_matches" in result) == (
+            20,
+            45,
+            False,
+        )
+    monkeypatch.setattr(tools, "_breakdown", failed)
+    result = tools.search_alerts(None, tools.SearchArgs(cel="true")).data
+    assert (len(result["alerts"]), result["not_listed"], "all_matches" in result) == (20, 45, False)
+
+
+def test_search_that_lists_every_match_adds_nothing(monkeypatch):
+    """Requirements: REV-79; assistant 3 (Q1: at most 20 rows to the model)."""
+    rows = [{"id": str(uuid4()), "name": "Replica lag", "severity": "critical"} for _ in range(20)]
+    monkeypatch.setattr(tools, "_feed", lambda *_: {"data": rows, "meta": {"total": "20"}})
+    monkeypatch.setattr(tools, "_breakdown", lambda *_: pytest.fail("no breakdown needed"))
+
+    result = tools.search_alerts(None, tools.SearchArgs(cel='display_status == "firing"')).data
+
+    assert set(result) == {"total", "alerts"}
