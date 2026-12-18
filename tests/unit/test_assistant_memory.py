@@ -522,6 +522,104 @@ def test_a_choice_is_the_one_the_message_states(memory, scripted, monkeypatch): 
     assert asked.memory.changes == {("usual", "severities"): {"severities": ["error", "critical"]}}
 
 
+def test_a_note_cant_keep_a_choice_that_the_message_doesnt_state(memory, scripted, monkeypatch):  # noqa: F811
+    """Requirements: REV-83; assistant 13; plan A2. Refused a severity that only an alert
+    shows, the model saved the request itself as a note. Another note of the message stays."""
+    choice = "Remember the severity of the newest alert as the one I look at"
+    _, fake, asked = ask(
+        f"{choice}, and call me Sam",
+        [
+            remember(choice, what="severities", severities=["critical"]),
+            verdict(remember=True),
+            calls(
+                ("remember", {"request": choice, "what": "note", "note": choice}),
+                ("remember", {"request": "call me Sam", "what": "note", "note": "call me Sam"}),
+            ),
+            text(""),
+        ],
+        monkeypatch=monkeypatch,
+    )
+    assert list(asked.memory.changes.values()) == [{"note": "call me Sam"}]
+    results = fake.requests[-1][2]["messages"][-1]["content"]
+    assert "only repeats the request" in json.loads(results[0]["content"])["error"]
+
+
+@pytest.mark.parametrize(
+    "fact",
+    [
+        {"what": "note", "note": "use the newest alert's severity as my usual severity"},
+        {"what": "word", "word": "usual severity", "meaning": "the newest alert's severity"},
+    ],
+    ids=lambda fact: fact["what"],
+)
+def test_what_an_alert_would_decide_is_no_note_or_meaning(memory, scripted, monkeypatch, fact):  # noqa: F811
+    """Requirements: REV-83; assistant 13; plan A2. The model skipped the choice and kept the
+    user's words, which leave the severity to whatever the newest alert says."""
+    message = "From now on, use the newest alert's severity as my usual severity"
+    part = "the newest alert's severity"
+    _, fake, asked = ask(
+        message,
+        [remember(message, **fact), verdict(remember=True, from_data=part), text("")],
+        monkeypatch=monkeypatch,
+    )
+    assert asked.memory.changes == {}
+    assert f"“{part}” leaves it to an alert" in last_result(fake)["error"]
+
+
+def test_a_one_word_pointer_blocks_no_note(memory, scripted, monkeypatch):  # noqa: F811
+    """Requirements: REV-83; assistant 13; plan A1. "That" may point at an earlier message."""
+    _, _, asked = ask(
+        "Remember that, and call me Sam",
+        [
+            remember("call me Sam", what="note", note="call me Sam"),
+            verdict(remember=True, from_data="that"),
+            text(""),
+        ],
+        monkeypatch=monkeypatch,
+    )
+    assert list(asked.memory.changes.values()) == [{"note": "call me Sam"}]
+
+
+@pytest.mark.parametrize(
+    "message,first,second",
+    [
+        ("תזכור שפרוד זה payments-eu", "שפרוד", "פרוד"),  # ש is "that"
+        ("תזכור: מונגו זה ledger-db", "מונגו", "מונגו"),  # מ belongs to the word
+    ],
+)
+def test_a_hebrew_word_that_may_hold_a_joined_letter_goes_back_once(
+    memory,  # noqa: F811
+    scripted,  # noqa: F811
+    monkeypatch,
+    message,
+    first,
+    second,
+):
+    """Requirements: REV-83; assistant 13. The model saved שפרוד for פרוד, and code can't
+    tell a joined letter from one of the word's own, so it asks the model once."""
+    meaning = message.split(" זה ")[1]
+    _, fake, asked = ask(
+        message,
+        [
+            remember(message, what="word", word=first, meaning=meaning),
+            verdict(remember=True),
+            remember(message, what="word", word=second, meaning=meaning),
+            text(""),
+        ],
+        monkeypatch=monkeypatch,
+    )
+    assert list(asked.memory.changes) == [("words", second)]
+    asked_back = json.loads(fake.requests[2][2]["messages"][-1]["content"][-1]["content"])
+    assert f"word “{first[1:]}”" in asked_back["error"]
+    # A word that starts with no such letter is saved at once.
+    prod = "תזכור שפרוד זה payments-eu"
+    word = {"what": "word", "word": "פרוד", "meaning": "payments-eu"}
+    _, _, asked = ask(
+        prod, [remember(prod, **word), verdict(remember=True), text("")], monkeypatch=monkeypatch
+    )
+    assert list(asked.memory.changes) == [("words", "פרוד")]
+
+
 @pytest.mark.parametrize(
     "shown,points,saved",
     [
