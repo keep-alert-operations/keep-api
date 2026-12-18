@@ -21,12 +21,19 @@ from keep.configuration.models import (
 )
 from keep.configuration.routes import get_definition
 from keep.models import Command, StrictModel, uuid_string
+from keep.request_budget import remaining
 from keep.search import SearchReader, SearchScope, SearchState
 from keep.search.control import check_search
 from keep.search.counts import CountQuery, CountReader, CountState
 from keep.search.projection import canonical
 from keep.search.reader import sort_spec
-from keep.shared.display_names import AlertGroupPage, AlertPage, documented, enrich_alerts
+from keep.shared.display_names import (
+    AlertGroupPage,
+    AlertPage,
+    documented,
+    enrich_alerts,
+    principal_names,
+)
 from keep.shared.errors import AppError, unavailable
 from keep.serialization import wire
 from keep.search_clients import search_client
@@ -108,6 +115,46 @@ def quick_counts(tenant_id: str, body: QuickCountRequest, request: Request):
         },
         "meta": {"profile": PROFILE},
     }
+
+
+def name_breakdown(tenant_id: str, request: Request, cel: str, q: str, include_suppressed: bool):
+    """The matches of a Feed filter broken down by alert name in one exact count, with
+    the names of the owners it lists (REV-79): the assistant's search uses it when its
+    rows leave matches out. The breakdown is None when its lists may be incomplete."""
+    # Within what is left of the caller's request budget, if any.
+    deadline = time.monotonic() + remaining(10)
+    db = request.app.state.db
+    settings = request.app.state.settings
+    with db.transaction() as conn:
+        _begin(conn, request, tenant_id, deadline)
+        before = _state(conn, tenant_id)
+        evaluated_at = conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+
+    def revalidate():
+        with db.transaction() as conn:
+            _begin(conn, request, tenant_id, deadline)
+            return _state(conn, tenant_id)
+
+    query = CountQuery(compile_expression(cel), q, include_suppressed, names=True)
+    batch = CountReader(search_client(request), settings.elasticsearch_index).read(
+        {"names": query},
+        tenant_id,
+        evaluated_at=evaluated_at,
+        before=before,
+        revalidate=revalidate,
+        deadline=deadline,
+    )
+    breakdown = (batch.names or {}).get("names")
+    ids = (
+        [owner for item in breakdown.names for owner in item.values["assignee_id"]]
+        if breakdown
+        else []
+    )
+    owners = {}
+    if ids:
+        with db.transaction(tenant_id) as conn:
+            owners = principal_names(conn, ids)
+    return {"total": batch.counts["names"], "breakdown": breakdown, "owners": owners}
 
 
 @router.post("/alerts/snapshot/close")

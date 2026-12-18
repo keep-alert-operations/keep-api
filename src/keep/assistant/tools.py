@@ -310,6 +310,52 @@ def _count(turn, cel, q="", include_suppressed=False):
     return int(result["counts"]["count"])
 
 
+def _breakdown(turn, args):
+    from keep.configuration.count_routes import name_breakdown
+
+    return name_breakdown(turn.tenant_id, turn.request, args.cel, args.q, args.include_suppressed)
+
+
+def _number(value):
+    """The Feed gives its totals as text."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _all_matches(turn, args, total):
+    """Every match of a search whose rows leave some out, by alert name, each name with
+    the counts of its own alerts only (REV-79, assistant 3 Q1). None when it can't be
+    told exactly: lists that may be incomplete, a failed count (the rows still go to the
+    model), or matches that changed since the rows were read."""
+    try:
+        found = _breakdown(turn, args)
+    except AppError:
+        return None
+    breakdown, owners = found["breakdown"], found["owners"]
+    if breakdown is None or found["total"] != total:
+        return None
+    names = {}
+    for item in breakdown.names:
+        entry = {"count": item.count, "display_status": item.statuses}
+        for by, values in item.values.items():
+            if by == "assignee_id":
+                # Two owners with the same name are counted together.
+                entry["owner"] = {}
+                for key, n in values.items():
+                    label = owners.get(key, key)
+                    entry["owner"][label] = entry["owner"].get(label, 0) + n
+            else:
+                entry[by] = values
+        other = {("owner" if k == "assignee_id" else k): n for k, n in item.other.items()}
+        if other:
+            entry["other_values"] = other
+        entry |= {k: v for k, v in (("oldest", item.oldest), ("newest", item.newest)) if v}
+        names[item.name] = entry
+    return {"names": names, "other_names": breakdown.other}
+
+
 def _alert_collection(turn, alert_id, collection, limit):
     from keep.alerts.history import collection_route
 
@@ -362,10 +408,15 @@ def _note(turn, note):
 def search_alerts(turn, args):
     page = _feed(turn, args, args.limit)
     items = page["data"][: args.limit]
-    return Outcome(
-        {"total": page["meta"].get("total"), "alerts": [_alert(item) for item in items]},
-        refs=[("alert", item["id"]) for item in items],
-    )
+    total = page["meta"].get("total")
+    data = {"total": total, "alerts": [_alert(item) for item in items]}
+    matched = _number(total)
+    if matched is not None and matched > len(items):
+        # The rows are only some of the matches: say what holds for all of them.
+        data["not_listed"] = matched - len(items)
+        if (spread := _all_matches(turn, args, matched)) is not None:
+            data["all_matches"] = spread
+    return Outcome(data, refs=[("alert", item["id"]) for item in items])
 
 
 def count_alerts(turn, args):
@@ -954,7 +1005,15 @@ def _registry():
         Tool(
             "search_alerts",
             "read",
-            "Find alerts in the Feed with a Keep CEL filter (at most 20 rows) and the total.",
+            "Find alerts in the Feed with a Keep CEL filter: at most 20 rows, newest first "
+            "unless sorted otherwise, and the total that matched. When the rows leave matches "
+            "out, not_listed says how many, and all_matches breaks every match down by alert "
+            "name (the 8 most frequent; other_names counts the rest): each name's count, the "
+            "display_status, severity, node_name, application and owner counts of its own "
+            "alerts (the most frequent values; other_values counts its alerts with another "
+            "value or none), and its oldest and newest timestamp. Say what holds for all the "
+            "matches from all_matches or count_alerts, not from the rows. A name's counts of "
+            "different fields don't show how they overlap.",
             SearchArgs,
             search_alerts,
             "Searching alerts",
@@ -963,7 +1022,9 @@ def _registry():
         Tool(
             "count_alerts",
             "read",
-            "Count alerts matching a Keep CEL filter.",
+            "Count alerts matching a Keep CEL filter. To count the alerts that meet several "
+            "conditions together, put them all in one filter: separate counts don't show "
+            "how their alerts overlap.",
             CountArgs,
             count_alerts,
             "Counting alerts",
