@@ -27,6 +27,7 @@ from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from keep.access import ROLE_RANK
 from keep.cel import CELUnavailableError, CELValidationError
+from keep.cel.catalog import alert_environment
 from keep.shared.errors import AppError
 
 from keep.assistant import blocks, selection
@@ -48,11 +49,12 @@ ACTIVITY_ALERTS, ACTIVITY_ENTRIES = 30, 3
 
 CelContext = Literal["feed", "rule", "correlation"]
 
-# Keep records no test, demo or noise status for an alert: a word like these in the name of
-# where it comes from is all that suggests it. A result whose names hold one says so beside
-# the data (REV-79, assistant 3), rather than a rule of the system prompt that every message
-# carries. An alert's own name and object say what went wrong, not where ("Ping test
-# failed", "/dev/sda1"), so they are not read.
+# Keep records no test, demo or noise status for an alert; it records only a v2 alert's
+# environment (REV-85). A word like these in the name of where an alert comes from suggests
+# more, so a result whose names hold one says so beside the data (REV-79, assistant 3),
+# rather than a rule of the system prompt that every message carries. An alert's own name
+# and object say what went wrong, not where ("Ping test failed", "/dev/sda1"), so they are
+# not read.
 NONPROD = frozenset(
     {
         "demo",
@@ -78,9 +80,11 @@ NONPROD = frozenset(
 )
 NAME_KEYS = ("node_name", "application", "component", "site")
 NAMES_NOTE = (
-    "Keep doesn't record whether alerts are test, demo or noise data. Names here such as "
-    '{names} only suggest it. If you mention it, say it is how they look to you ("looks '
-    'like"), not as a fact or as a settled reason that these alerts matter less.'
+    "Keep records where a v2 alert comes from only in its environment field (production, "
+    "integration, stage, development or test; v1 alerts have none). Names here such as "
+    "{names} don't change it and only suggest test, demo or noise data. If you mention what "
+    'they suggest, say it is how they look to you ("looks like"), not as a fact or as a '
+    "settled reason that these alerts matter less."
 )
 
 
@@ -139,6 +143,7 @@ ALERT_KEYS = (
     "object",
     "node_name",
     "site",
+    "environment",
     "timestamp",
     "suppressed",
     "dismissal",
@@ -408,7 +413,12 @@ def _all_matches(turn, args, total):
     names = {}
     for item in breakdown.names:
         entry = {"count": item.count, "display_status": item.statuses}
+        # v1 alerts have no environment (REV-85), so a name with none lists nothing and
+        # counts nothing for it.
+        skipped = set() if item.values.get("environment") else {"environment"}
         for by, values in item.values.items():
+            if by in skipped:
+                continue
             if by == "assignee_id":
                 # Two owners with the same name are counted together.
                 entry["owner"] = {}
@@ -417,7 +427,11 @@ def _all_matches(turn, args, total):
                     entry["owner"][label] = entry["owner"].get(label, 0) + n
             else:
                 entry[by] = values
-        other = {("owner" if k == "assignee_id" else k): n for k, n in item.other.items()}
+        other = {
+            ("owner" if k == "assignee_id" else k): n
+            for k, n in item.other.items()
+            if k not in skipped
+        }
         if other:
             entry["other_values"] = other
         entry |= {k: v for k, v in (("oldest", item.oldest), ("newest", item.newest)) if v}
@@ -542,6 +556,9 @@ def _selected_row(alert):
             "object": short(alert.get("object"), ROW_TEXT),
             "node_name": short(alert.get("node_name"), ROW_TEXT),
             "site": short(alert.get("site"), ROW_TEXT),
+            # Stored rows hold production as NULL; v1 has none, so _filled leaves it out
+            # (REV-85).
+            "environment": alert_environment(alert),
             "timestamp": _second(alert["timestamp"]),
         }
     )

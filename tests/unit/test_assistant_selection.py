@@ -372,8 +372,11 @@ def test_hundred_long_hebrew_alerts_are_read_in_at_most_five_calls(stored):
         "component",
         "node_name",
         "site",
+        # A stored v2 row without one is production (REV-85).
+        "environment",
         "timestamp",
     }
+    assert row["environment"] == "production"
     assert len(row["name"]) == 80 and {len(row[key]) for key in ("owner", "site")} == {40}
     assert "\\u05" not in pages[0][0]  # Hebrew as written
 
@@ -386,7 +389,8 @@ def test_selected_alerts_on_demo_nodes_come_with_a_note_and_stay_bounded(stored)
     pages, _ = read_all(stored.ids)
     assert len(pages) <= 5
     for _, data in pages:
-        assert "Keep doesn't record whether alerts are test" in data["names_note"]
+        # Since REV-85 the note points to the environment field (user decision Q2).
+        assert "only in its environment field" in data["names_note"]
         assert "demo-" in data["names_note"]
 
 

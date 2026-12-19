@@ -172,6 +172,7 @@ LABELS = {
     "object": "Object",
     "node_name": "Node",
     "site": "Site",
+    "environment": "Environment",
     "operator": "Operator",
     "provider": "Provider",
     "alert_rule_url": "Alert rule",
