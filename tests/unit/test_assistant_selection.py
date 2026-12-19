@@ -359,6 +359,7 @@ def test_hundred_long_hebrew_alerts_are_read_in_at_most_five_calls(stored):
     assert [row["id"] for row in rows] == stored.ids
     assert refs == [("alert", alert_id) for alert_id in stored.ids]
     assert {data["selected"] for _, data in pages} == {100}
+    assert all("names_note" not in data for _, data in pages)
     row = rows[0]
     assert set(row) == {
         "id",
@@ -375,6 +376,18 @@ def test_hundred_long_hebrew_alerts_are_read_in_at_most_five_calls(stored):
     }
     assert len(row["name"]) == 80 and {len(row[key]) for key in ("owner", "site")} == {40}
     assert "\\u05" not in pages[0][0]  # Hebrew as written
+
+
+def test_selected_alerts_on_demo_nodes_come_with_a_note_and_stay_bounded(stored):
+    """Requirements: REV-79, REV-80; assistant 3 (Q7). Keep records no test or demo
+    status, so names that suggest one come with a note saying so, inside the same bound."""
+    for row in stored.rows.values():
+        row["node_name"] = "demo-" + long_text(250)
+    pages, _ = read_all(stored.ids)
+    assert len(pages) <= 5
+    for _, data in pages:
+        assert "Keep doesn't record whether alerts are test" in data["names_note"]
+        assert "demo-" in data["names_note"]
 
 
 def test_notes_and_history_cover_the_first_thirty_in_at_most_four_calls(stored):

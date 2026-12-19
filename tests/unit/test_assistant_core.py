@@ -1591,3 +1591,61 @@ def test_search_that_lists_every_match_adds_nothing(monkeypatch):
     result = tools.search_alerts(None, tools.SearchArgs(cel='display_status == "firing"')).data
 
     assert set(result) == {"total", "alerts"}
+
+
+def test_names_that_suggest_test_data_come_with_a_note(monkeypatch):
+    """Requirements: REV-79; assistant 3 (Q1, Q2, Q3, Q7).
+
+    Asked which alerts it could ignore, the model said alerts on a demo or staging node
+    were test data, as a fact, though Keep records no such thing. A result whose names
+    hold such a word says beside them that the names only suggest it; other results are
+    unchanged.
+    """
+    rows = [
+        {"id": str(uuid4()), "name": "Health check failed", "node_name": "staging-web-2"},
+        {"id": str(uuid4()), "name": "Queue backlog", "application": "orders"},
+    ]
+    monkeypatch.setattr(tools, "_feed", lambda *_: {"data": rows, "meta": {"total": "2"}})
+    result = tools.search_alerts(None, tools.SearchArgs()).data
+    assert '"staging-web-2" only suggest it' in result["names_note"]
+    assert "Keep doesn't record whether alerts are test, demo or noise data" in result["names_note"]
+    assert "Queue backlog" not in result["names_note"]
+
+    # Whole words of where an alert comes from only: a "test" inside another word, and an
+    # alert's own name or object, which say what went wrong, suggest nothing.
+    plain = [
+        {"id": str(uuid4()), "name": "Contest API errors", "node_name": "latest-db-1"},
+        {"id": str(uuid4()), "name": "Ping test failed", "object": "/dev/sda1"},
+    ]
+    monkeypatch.setattr(tools, "_feed", lambda *_: {"data": plain, "meta": {"total": "2"}})
+    assert "names_note" not in tools.search_alerts(None, tools.SearchArgs()).data
+
+    # A name that only the breakdown of all matches holds counts too.
+    spread = {"names": {"Disk full": {"count": 30, "node_name": {"demo-node-07": 30}}}}
+    data = tools.with_names_note({}, plain, spread)
+    assert '"demo-node-07"' in data["names_note"]
+
+    detail = tools.alert_detail({"id": "a", "application": "qa-reports"}, [], [], [])
+    assert '"qa-reports"' in detail["names_note"]
+    assert "names_note" not in tools.alert_detail({"id": "a", "name": "Disk full"}, [], [], [])
+
+    # An incident's linked alerts too.
+    incident = {"id": str(uuid4()), "title": "Checkout down"}
+    monkeypatch.setattr("keep.incidents.routes.detail", lambda *_: {"data": incident})
+    monkeypatch.setattr("keep.incidents.history.linked_alerts", lambda *_, **__: {"data": rows})
+    monkeypatch.setattr(tools, "_incident_collection", lambda *_: [])
+    reader = SimpleNamespace(tenant_id=str(uuid4()), request=None, actor_id=str(uuid4()))
+    args = tools.IncidentArgs(incident_id=incident["id"])
+    assert '"staging-web-2"' in tools.get_incident(reader, args).data["names_note"]
+
+
+def test_the_names_note_gives_way_before_the_data(monkeypatch):
+    """Requirements: REV-79; assistant 3 (Q1) and 4 (bounded tool results). A result that
+    fits only without the note keeps its data."""
+    data = tools.with_names_note(
+        {"alerts": [{"note": "x" * (tools.MAX_RESULT_BYTES - 200)}]},
+        [{"node_name": "staging-web-2"}],
+    )
+    assert "names_note" in data
+    shown = json.loads(tools.result_text("search_alerts", data))["data"]
+    assert shown["alerts"] == data["alerts"] and "names_note" not in shown

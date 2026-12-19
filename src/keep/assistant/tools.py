@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
+import re
 from typing import Annotated, Callable, Literal
 
 from fastapi import Response
@@ -46,6 +47,41 @@ ROW_NAME, ROW_TEXT, ROW_NOTE = 80, 40, 200
 ACTIVITY_ALERTS, ACTIVITY_ENTRIES = 30, 3
 
 CelContext = Literal["feed", "rule", "correlation"]
+
+# Keep records no test, demo or noise status for an alert: a word like these in the name of
+# where it comes from is all that suggests it. A result whose names hold one says so beside
+# the data (REV-79, assistant 3), rather than a rule of the system prompt that every message
+# carries. An alert's own name and object say what went wrong, not where ("Ping test
+# failed", "/dev/sda1"), so they are not read.
+NONPROD = frozenset(
+    {
+        "demo",
+        "dev",
+        "dummy",
+        "fake",
+        "lab",
+        "loadtest",
+        "mock",
+        "nonprod",
+        "perf",
+        "poc",
+        "preprod",
+        "qa",
+        "sandbox",
+        "staging",
+        "stg",
+        "test",
+        "testing",
+        "tests",
+        "uat",
+    }
+)
+NAME_KEYS = ("node_name", "application", "component", "site")
+NAMES_NOTE = (
+    "Keep doesn't record whether alerts are test, demo or noise data. Names here such as "
+    '{names} only suggest it. If you mention it, say it is how they look to you ("looks '
+    'like"), not as a fact or as a settled reason that these alerts matter less.'
+)
 
 
 class ToolRefused(Exception):
@@ -130,6 +166,39 @@ INCIDENT_KEYS = (
 
 def _alert(item):
     return compact(item, ALERT_KEYS)
+
+
+def _nonprod_names(alerts, spread=None):
+    """The ``NAME_KEYS`` values of ``alerts`` and of a search's ``all_matches`` that hold a
+    word of ``NONPROD``, in the order met."""
+    found = []
+
+    def see(value):
+        if isinstance(value, str) and value not in found:
+            if NONPROD.intersection(re.split(r"[^0-9a-z]+", value.casefold())):
+                found.append(value)
+
+    for alert in alerts:
+        for key in NAME_KEYS:
+            see(alert.get(key))
+    for entry in ((spread or {}).get("names") or {}).values():
+        for key in NAME_KEYS:
+            for value in entry.get(key) or ():
+                see(value)
+    return found
+
+
+def _names_note(names):
+    # Quoted, so that a name can't read as part of the note's own words.
+    quoted = (json.dumps(short(name, ROW_TEXT), ensure_ascii=False) for name in names[:3])
+    return NAMES_NOTE.format(names=", ".join(quoted))
+
+
+def with_names_note(data, alerts, spread=None):
+    """``data`` with ``names_note`` when a name in it suggests test, demo or noise data."""
+    if names := _nonprod_names(alerts, spread):
+        data["names_note"] = _names_note(names)
+    return data
 
 
 def _incident(item):
@@ -416,7 +485,13 @@ def search_alerts(turn, args):
         data["not_listed"] = matched - len(items)
         if (spread := _all_matches(turn, args, matched)) is not None:
             data["all_matches"] = spread
+    with_names_note(data, data["alerts"], data.get("all_matches"))
     return Outcome(data, refs=[("alert", item["id"]) for item in items])
+
+
+def alert_detail(alert, history, notes, occurrences):
+    data = {"alert": alert, "history": history, "notes": notes, "occurrences": occurrences}
+    return with_names_note(data, [alert])
 
 
 def count_alerts(turn, args):
@@ -431,14 +506,12 @@ def get_alert(turn, args):
     notes = _alert_collection(turn, args.alert_id, "notes", 10)
     occurrences = _alert_collection(turn, args.alert_id, "occurrences", 5)
     return Outcome(
-        {
-            "alert": _alert(alert),
-            "history": [_activity(entry) for entry in history],
-            "notes": [_note(turn, note) for note in notes],
-            "occurrences": [
-                compact(item, ("number", "opened_at", "resolved_at")) for item in occurrences
-            ],
-        },
+        alert_detail(
+            _alert(alert),
+            [_activity(entry) for entry in history],
+            [_note(turn, note) for note in notes],
+            [compact(item, ("number", "opened_at", "resolved_at")) for item in occurrences],
+        ),
         refs=[("alert", args.alert_id)]
         + ([("incident", alert["active_incident_id"])] if alert.get("active_incident_id") else []),
     )
@@ -534,6 +607,9 @@ def read_selected_alerts(turn, args):
         ]
         alerts = {str(alert["id"]): alert for alert in enrich_alerts(conn, turn.tenant_id, found)}
     empty = {**head, "alerts": [], "next_offset": selection.MAX_SELECTED}
+    if _nonprod_names(_selected_row(alerts[i]) for i in wanted[args.offset :] if i in alerts):
+        # Room for a names_note that names three long names of four-byte characters.
+        empty["names_note"] = _names_note(["\U00010000" * ROW_TEXT] * 3)
     room = MAX_RESULT_BYTES - len(result_text("read_selected_alerts", empty).encode())
     rows, refs = [], []
     for position, alert_id in enumerate(wanted[args.offset :], args.offset):
@@ -549,10 +625,11 @@ def read_selected_alerts(turn, args):
                 continue
         room -= len(_json(row).encode()) + 1
         if room < 0 and rows:
-            return Outcome({**head, "alerts": rows, "next_offset": position}, refs=refs)
+            page = {**head, "alerts": rows, "next_offset": position}
+            return Outcome(with_names_note(page, rows), refs=refs)
         rows.append(row)
         refs.append(("alert", alert_id))
-    return Outcome({**head, "alerts": rows}, refs=refs)
+    return Outcome(with_names_note({**head, "alerts": rows}, rows), refs=refs)
 
 
 def list_incidents(turn, args):
@@ -601,13 +678,17 @@ def get_incident(turn, args):
     alerts = linked_alerts(
         turn.tenant_id, args.incident_id, turn.request, limit=MAX_ROWS, cursor=None
     )["data"]
+    linked = [_alert(item) for item in alerts]
     return Outcome(
-        {
-            "incident": _incident(incident),
-            "activity": [_activity(entry) for entry in activity],
-            "notes": [_note(turn, note) for note in notes],
-            "alerts": [_alert(item) for item in alerts],
-        },
+        with_names_note(
+            {
+                "incident": _incident(incident),
+                "activity": [_activity(entry) for entry in activity],
+                "notes": [_note(turn, note) for note in notes],
+                "alerts": linked,
+            },
+            linked,
+        ),
         refs=[("incident", args.incident_id)]
         + [("alert", item["id"]) for item in alerts if item.get("id")],
     )
@@ -1286,6 +1367,10 @@ def _json(value):
 def result_text(name, data):
     """Tool output for the model, marked as data and bounded."""
     text = _json({"tool": name, "data": data})
+    if len(text.encode()) > MAX_RESULT_BYTES and isinstance(data, dict) and "names_note" in data:
+        # The names note gives way before the data does.
+        data = {key: value for key, value in data.items() if key != "names_note"}
+        text = _json({"tool": name, "data": data})
     if len(text.encode()) > MAX_RESULT_BYTES:
         text = json.dumps(
             {"tool": name, "data": None, "note": "The result was too large; narrow the request."}
