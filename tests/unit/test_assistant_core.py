@@ -1507,6 +1507,29 @@ def test_prompt_says_which_field_is_keeps_status():
     assert "Firing means firing with no owner" in text
 
 
+def test_prompt_lists_every_filter_field_but_environment():
+    """Requirements: REV-85; assistant 3 (the environment reaches the model in results).
+
+    Listing environment changed every turn's system prompt, and a turn that looks nothing
+    up lost answers in the assistant-learning harness; filters still accept the field.
+    """
+    from keep.assistant.prompt import cel_fields, system_prompt
+    from keep.cel.routes import describe_profile
+
+    text = system_prompt(
+        actor={"display_name": "Dana", "id": str(uuid4())},
+        role="edit",
+        tenant={"name": "Payments", "kind": "specific"},
+        screen={},
+    )
+    (line,) = [line for line in text.split("\n") if line.startswith("Alert filters are Keep CEL")]
+    listed = {part.split(" (")[0] for part in cel_fields()[1].split("; ")}
+    catalog = {item.name for item in describe_profile("feed").fields}
+    assert "environment" in catalog
+    assert listed == catalog - {"environment"}
+    assert "environment" not in line and "site (string)" in line
+
+
 def test_search_breaks_every_match_down_by_alert_name(monkeypatch):
     """Requirements: REV-79; assistant 3 (Q1: at most 20 rows to the model).
 
@@ -1582,6 +1605,47 @@ def test_search_breaks_every_match_down_by_alert_name(monkeypatch):
     assert (len(result["alerts"]), result["not_listed"], "all_matches" in result) == (20, 45, False)
 
 
+def test_all_matches_count_environments_and_leave_them_out_for_v1(monkeypatch):
+    """Requirements: REV-79, REV-85; assistant 3 (Q1 breakdown)."""
+    from keep.search.counts import NameBreakdown, NameCount
+
+    rows = [{"id": str(uuid4()), "name": "Disk full", "severity": "high"} for _ in range(20)]
+    v2 = NameCount(
+        "Disk full",
+        30,
+        {"severity": {"high": 30}, "environment": {"production": 18, "stage": 12}},
+        {},
+        {"firing": 30},
+        None,
+        None,
+    )
+    v1 = NameCount(
+        "Disk full",
+        30,
+        {"severity": {"major": 30}, "environment": {}},
+        {"environment": 30},
+        {"firing": 30},
+        None,
+        None,
+    )
+    monkeypatch.setattr(tools, "_feed", lambda *_: {"data": rows, "meta": {"total": "30"}})
+    for item, expected in ((v2, {"production": 18, "stage": 12}), (v1, None)):
+        found = {"total": 30, "breakdown": NameBreakdown([item], 0), "owners": {}}
+        monkeypatch.setattr(tools, "_breakdown", lambda turn, args, f=found: f)
+        entry = tools.search_alerts(None, tools.SearchArgs()).data["all_matches"]["names"][
+            "Disk full"
+        ]
+        assert entry.get("environment") == expected
+        assert "other_values" not in entry
+
+
+def test_alert_rows_carry_the_environment_of_v2_alerts():
+    """Requirements: REV-85; assistant 3 (Q1, Q2, Q3)."""
+    assert "environment" in tools.ALERT_KEYS
+    assert tools._alert({"id": "a", "environment": "stage"})["environment"] == "stage"
+    assert "environment" not in tools._alert({"id": "a", "environment": None})
+
+
 def test_search_that_lists_every_match_adds_nothing(monkeypatch):
     """Requirements: REV-79; assistant 3 (Q1: at most 20 rows to the model)."""
     rows = [{"id": str(uuid4()), "name": "Replica lag", "severity": "critical"} for _ in range(20)]
@@ -1607,9 +1671,13 @@ def test_names_that_suggest_test_data_come_with_a_note(monkeypatch):
     ]
     monkeypatch.setattr(tools, "_feed", lambda *_: {"data": rows, "meta": {"total": "2"}})
     result = tools.search_alerts(None, tools.SearchArgs()).data
-    assert '"staging-web-2" only suggest it' in result["names_note"]
-    assert "Keep doesn't record whether alerts are test, demo or noise data" in result["names_note"]
-    assert "Queue backlog" not in result["names_note"]
+    # Since REV-85 the note points to the environment field instead of saying that Keep
+    # records nothing (user decision Q2 of 2026-12-19).
+    note = result["names_note"]
+    assert "Keep records where a v2 alert comes from only in its environment field" in note
+    assert '"staging-web-2" don\'t change it and only suggest test, demo or noise data' in note
+    assert "Keep doesn't record" not in note
+    assert "Queue backlog" not in note
 
     # Whole words of where an alert comes from only: a "test" inside another word, and an
     # alert's own name or object, which say what went wrong, suggest nothing.

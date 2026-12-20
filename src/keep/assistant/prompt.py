@@ -116,12 +116,23 @@ def read_screen(conn, tenant, context):
     return label, screen
 
 
+# Filter fields the system prompt doesn't list, although filters accept them. A v2 alert's
+# environment (REV-85) reaches the model in alert results, the all-matches breakdown and the
+# names note. Listing it changed every turn's prompt, and a turn that looks nothing up
+# ("Forget what you know about me") fell from 18/20 to 11/20 in delivery's
+# assistant-learning harness, while leaving it out kept every case (user decision,
+# 2026-12-20).
+UNLISTED_FIELDS = frozenset({"environment"})
+
+
 def cel_fields():
     from keep.cel.routes import describe_profile
 
     profile = describe_profile("feed")
     parts = []
     for item in profile.fields:
+        if item.name in UNLISTED_FIELDS:
+            continue
         text = f"{item.name} ({item.type}"
         if item.values:
             text += ": " + ", ".join(item.values)
