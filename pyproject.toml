@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Product HTTP API, password sign-in sessions, scoped commands, operator provisioning and live/SSE updates."
 requires-python = ">=3.13,<3.14"
 dependencies = [
-  "keep-domain[runtime] @ git+https://github.com/keep-alert-operations/keep-domain.git@58d99b21876156e667cdc072ed2cb81e5fd92c2f",
+  "keep-domain[runtime] @ git+https://github.com/keep-alert-operations/keep-domain.git@a061e79bc9f954cca6cbfe86401b91039d06c7b3",
   "ldap3>=2.9,<3",
   "uvicorn>=0.34,<1",
   "httptools>=0.8,<1",
