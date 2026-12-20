@@ -219,6 +219,27 @@ for _table in TABLES:
     )
 
 
+# Current dashboard panels that reference one preset.
+_REFERENCES = """FROM dashboard_panels p JOIN dashboards d
+                    ON d.tenant_id=p.tenant_id AND d.id=p.dashboard_id
+                    WHERE p.tenant_id=%s AND p.preset_id=%s AND d.deleted_at IS NULL"""
+
+
+def reference_state(conn, tenant, preset):
+    """{total, revision} of a preset's current references.
+
+    The revision hashes the exact reference set, including displayed dashboard
+    names; the references route returns it and a preset delete may require it (REV-88).
+    """
+    return conn.execute(
+        """SELECT count(*) AS total,encode(sha256(convert_to(COALESCE(
+            string_agg(jsonb_build_array(d.id,d.name,p.id)::text,',' ORDER BY d.id,p.id),
+            ''),'UTF8')),'hex') AS revision """
+        + _REFERENCES,
+        (tenant, preset),
+    ).fetchone()
+
+
 @router.get("/presets/{resource_id}/references")
 def preset_references(
     tenant_id: str,
@@ -238,19 +259,13 @@ def preset_references(
         old = codec.decode(cursor) if cursor else None
         # Hash the exact returned reference set, including displayed names. An
         # unrelated configuration edit does not invalidate this traversal.
-        source = """FROM dashboard_panels p JOIN dashboards d
-                    ON d.tenant_id=p.tenant_id AND d.id=p.dashboard_id
-                    WHERE p.tenant_id=%s AND p.preset_id=%s AND d.deleted_at IS NULL"""
-        state = conn.execute(
-            """SELECT count(*) AS total,encode(sha256(convert_to(COALESCE(
-                string_agg(jsonb_build_array(d.id,d.name,p.id)::text,',' ORDER BY d.id,p.id),
-                ''),'UTF8')),'hex') AS revision """
-            + source,
-            (tenant_id, resource_id),
-        ).fetchone()
+        state = reference_state(conn, tenant_id, resource_id)
         if old and old["reference_revision"] != state["revision"]:
             raise AppError("list_changed", "References changed; restart from the first page.", 409)
-        query = "SELECT d.id AS dashboard_id,d.name AS dashboard_name,p.id AS panel_id " + source
+        query = (
+            "SELECT d.id AS dashboard_id,d.name AS dashboard_name,p.id AS panel_id,"
+            "p.title AS panel_title,p.type AS panel_type " + _REFERENCES
+        )
         args = [tenant_id, resource_id]
         if old:
             query += " AND (d.id,p.id)>(%s,%s)"
