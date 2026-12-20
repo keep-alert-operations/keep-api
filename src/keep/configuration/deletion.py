@@ -1,7 +1,11 @@
-"""Protected configuration deletion; independent evidence never spans SQL locks."""
+"""Preset and dashboard deletion.
+
+A delete commits in one PostgreSQL transaction and needs no recovery evidence (REV-87).
+Protected jobs accepted before that keep their evidence path, where independent evidence
+never spans SQL locks.
+"""
 
 from dataclasses import asdict
-from hashlib import sha256
 from uuid import uuid4
 
 from fastapi import APIRouter, Request
@@ -12,7 +16,6 @@ from psycopg.types.json import Jsonb
 from keep.access import ROLE_RANK, authorize, effective_role
 from keep.alerts.routes import delete_command
 from keep.configuration.routes import TABLES, get_definition, public
-from keep.ingestion.native import canonical
 from keep.models import uuid_string
 from keep.recovery.evidence import Evidence, append_verified
 from keep.shared.errors import AppError, unavailable
@@ -84,6 +87,63 @@ def _authorized_commit(conn, job, request):
         raise AppError("access_changed", "Deletion authorization changed.", 403)
 
 
+def _commit(conn, tenant_id, table, resource_id, current, now, actor_id, actor_label, command_id):
+    """Tombstone, final revision and deleted activity; returns the deletion receipt."""
+    snapshot = public(get_definition(conn, tenant_id, table, resource_id))
+    final_revision = current + 1
+    snapshot.update(
+        revision=str(final_revision),
+        deleted_at=wire(now),
+        updated_at=wire(now),
+        updated_by=str(actor_id),
+    )
+    conn.execute(
+        sql.SQL(
+            "UPDATE {} SET revision=%s,deleted_at=%s,updated_at=%s,updated_by=%s WHERE tenant_id=%s AND id=%s"
+        ).format(sql.Identifier(table)),
+        (final_revision, now, now, actor_id, tenant_id, resource_id),
+    )
+    if table == "dashboards":
+        conn.execute(
+            "DELETE FROM dashboard_panels WHERE tenant_id=%s AND dashboard_id=%s",
+            (tenant_id, resource_id),
+        )
+    conn.execute(
+        sql.SQL(
+            "INSERT INTO {}(tenant_id,id,revision,snapshot,recorded_at,actor_id) VALUES(%s,%s,%s,%s,%s,%s)"
+        ).format(sql.Identifier(TABLES[table])),
+        (tenant_id, resource_id, final_revision, Jsonb(snapshot), now, actor_id),
+    )
+    conn.execute(
+        "INSERT INTO configuration_activity(id,tenant_id,resource_kind,resource_id,revision,kind,command_id,actor_id,actor_label,before_revision,after_revision,recorded_at) VALUES(%s,%s,%s,%s,%s,'deleted',%s,%s,%s,%s,%s,%s)",
+        (
+            uuid4(),
+            tenant_id,
+            table[:-1],
+            resource_id,
+            final_revision,
+            command_id,
+            actor_id,
+            actor_label,
+            current,
+            final_revision,
+            now,
+        ),
+    )
+    return {
+        "data": {"id": str(resource_id), "deleted": True, "revision": str(final_revision)},
+        "meta": {"revision": str(final_revision)},
+    }
+
+
+def _announce(conn, tenant_id):
+    # The live_hint_outbox trigger commits its durable hint here.
+    conn.execute(
+        "UPDATE tenant_view_state SET view_generation=view_generation+1,resource_generation=resource_generation+1 WHERE tenant_id=%s",
+        (tenant_id,),
+    )
+
+
 def _cancel_error(job):
     code = job["error_code"] or "revision_conflict"
     return AppError(
@@ -148,62 +208,18 @@ def resume_delete(database, store, tenant_id, job_id, request=None):
                     )
                     job = {**job, "state": "cancelled", "error_code": failure.code}
                 else:
-                    snapshot = public(get_definition(conn, tenant_id, table, job["resource_id"]))
-                    final_revision = row["revision"] + 1
-                    snapshot.update(
-                        revision=str(final_revision),
-                        deleted_at=wire(now),
-                        updated_at=wire(now),
-                        updated_by=str(job["actor_id"]),
+                    # The revision check above makes row["revision"] the expected one.
+                    receipt = _commit(
+                        conn,
+                        tenant_id,
+                        table,
+                        job["resource_id"],
+                        row["revision"],
+                        now,
+                        job["actor_id"],
+                        job["actor_label"],
+                        job["command_id"],
                     )
-                    conn.execute(
-                        sql.SQL(
-                            "UPDATE {} SET revision=%s,deleted_at=%s,updated_at=%s,updated_by=%s WHERE tenant_id=%s AND id=%s"
-                        ).format(sql.Identifier(table)),
-                        (final_revision, now, now, job["actor_id"], tenant_id, job["resource_id"]),
-                    )
-                    if table == "dashboards":
-                        conn.execute(
-                            "DELETE FROM dashboard_panels WHERE tenant_id=%s AND dashboard_id=%s",
-                            (tenant_id, job["resource_id"]),
-                        )
-                    conn.execute(
-                        sql.SQL(
-                            "INSERT INTO {}(tenant_id,id,revision,snapshot,recorded_at,actor_id) VALUES(%s,%s,%s,%s,%s,%s)"
-                        ).format(sql.Identifier(TABLES[table])),
-                        (
-                            tenant_id,
-                            job["resource_id"],
-                            final_revision,
-                            Jsonb(snapshot),
-                            now,
-                            job["actor_id"],
-                        ),
-                    )
-                    conn.execute(
-                        "INSERT INTO configuration_activity(id,tenant_id,resource_kind,resource_id,revision,kind,command_id,actor_id,actor_label,before_revision,after_revision,recorded_at) VALUES(%s,%s,%s,%s,%s,'deleted',%s,%s,%s,%s,%s,%s)",
-                        (
-                            uuid4(),
-                            tenant_id,
-                            job["resource_kind"],
-                            job["resource_id"],
-                            final_revision,
-                            job["command_id"],
-                            job["actor_id"],
-                            job["actor_label"],
-                            job["expected_revision"],
-                            final_revision,
-                            now,
-                        ),
-                    )
-                    receipt = {
-                        "data": {
-                            "id": str(job["resource_id"]),
-                            "deleted": True,
-                            "revision": str(final_revision),
-                        },
-                        "meta": {"revision": str(final_revision)},
-                    }
                     save_result(
                         conn,
                         job["scope"],
@@ -215,11 +231,7 @@ def resume_delete(database, store, tenant_id, job_id, request=None):
                         "UPDATE configuration_delete_jobs SET state='deleted',intent_ack=%s,receipt=%s,updated_at=%s WHERE id=%s",
                         (intent_ack, Jsonb(receipt), now, job_id),
                     )
-                    # The live_hint_outbox trigger commits its durable hint here.
-                    conn.execute(
-                        "UPDATE tenant_view_state SET view_generation=view_generation+1,resource_generation=resource_generation+1 WHERE tenant_id=%s",
-                        (tenant_id,),
-                    )
+                    _announce(conn, tenant_id)
                     job = {**job, "state": "deleted", "receipt": receipt}
     if job["state"] == "cancelled":
         if job["cancel_ack"] is None:
@@ -264,12 +276,14 @@ def delete(request, tenant_id, resource_id, table):
         ).fetchone()
         if job and bytes(job["fingerprint"]) != fingerprint:
             raise AppError("idempotency_conflict", "Command identity has different content.", 409)
-        if prior is not None and (not job or job["state"] == "final_protected"):
+        if prior is not None and (not job or job["state"] in ("final_protected", "committed")):
             return prior
-        _ready(conn)
-        if store is None:
-            raise unavailable("recovery_evidence_required")
-        if not job:
+        if job:
+            # A protected job accepted before REV-87 resumes only on its evidence path.
+            _ready(conn)
+            if store is None:
+                raise unavailable("recovery_evidence_required")
+        else:
             _guard(conn, tenant_id)
             row = get_definition(conn, tenant_id, table, resource_id, True)
             revision(row, body.expected_revision)
@@ -285,22 +299,25 @@ def delete(request, tenant_id, resource_id, table):
                     "An accepted deletion needs reconciliation before another command.",
                     409,
                 )
-            job_id = uuid4()
-            digest = sha256(
-                canonical(
-                    {
-                        "job_id": str(job_id),
-                        "tenant_id": tenant_id,
-                        "resource_id": resource_id,
-                        "kind": table[:-1],
-                        "revision": str(row["revision"] + 1),
-                    }
-                )
-            ).hexdigest()
-            job = conn.execute(
-                "INSERT INTO configuration_delete_jobs(id,tenant_id,resource_kind,resource_id,scope,command_id,fingerprint,expected_revision,actor_id,actor_label,intent_id,final_id,cancel_id,digest,state) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'prepared') RETURNING *",
+            # REV-87: commit in this transaction with no recovery evidence.
+            now = conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+            receipt = _commit(
+                conn,
+                tenant_id,
+                table,
+                resource_id,
+                row["revision"],
+                now,
+                actor["id"],
+                actor["display_name"],
+                body.command_id,
+            )
+            # The job precedes the receipt so its retention entry links to it. A
+            # committed job holds no evidence and no copy of the receipt.
+            conn.execute(
+                "INSERT INTO configuration_delete_jobs(id,tenant_id,resource_kind,resource_id,scope,command_id,fingerprint,expected_revision,actor_id,actor_label,state,created_at,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'committed',%s,%s)",
                 (
-                    job_id,
+                    uuid4(),
                     tenant_id,
                     table[:-1],
                     resource_id,
@@ -310,12 +327,13 @@ def delete(request, tenant_id, resource_id, table):
                     row["revision"],
                     actor["id"],
                     actor["display_name"],
-                    uuid4(),
-                    uuid4(),
-                    uuid4(),
-                    digest,
+                    now,
+                    now,
                 ),
-            ).fetchone()
+            )
+            result = save_result(conn, scope, body.command_id, fingerprint, receipt)
+            _announce(conn, tenant_id)
+            return result
     result = resume_delete(database, store, tenant_id, job["id"], request)
     # Reauthorize after the final network hop before releasing protected output.
     with database.transaction() as conn:

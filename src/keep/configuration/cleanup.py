@@ -15,7 +15,8 @@ def _scrub_jobs(conn, tenant, kind, resource, limit):
         """UPDATE configuration_delete_jobs SET actor_label=NULL WHERE id IN (
           SELECT j.id FROM configuration_delete_jobs j WHERE j.tenant_id=%s AND j.resource_kind=%s AND j.resource_id=%s
           AND j.actor_label IS NOT NULL AND j.receipt IS NULL AND j.updated_at+interval '2160 hours'<=clock_timestamp()
-          AND ((j.state='final_protected' AND j.final_ack IS NOT NULL) OR (j.state='cancelled' AND j.cancel_ack IS NOT NULL))
+          AND ((j.state='final_protected' AND j.final_ack IS NOT NULL) OR j.state='committed'
+            OR (j.state='cancelled' AND j.cancel_ack IS NOT NULL))
           AND NOT EXISTS(SELECT 1 FROM command_retention c WHERE c.configuration_delete_id=j.id)
           AND NOT EXISTS(SELECT 1 FROM configuration_retention_holds h WHERE h.tenant_id=j.tenant_id
                 AND h.resource_kind=j.resource_kind AND h.resource_id=j.resource_id AND h.released_at IS NULL
@@ -64,8 +65,10 @@ def cleanup_configuration(db, tenant, kind, resource, *, limit=100):
         if pending:
             return False
         if row["deleted_at"] is not None:
+            # A committed delete (REV-87) is final without evidence; a protected one
+            # needs its acknowledged final fence.
             proof = conn.execute(
-                "SELECT 1 FROM configuration_delete_jobs j JOIN configuration_identities i USING(tenant_id,resource_kind,resource_id) WHERE j.tenant_id=%s AND j.resource_kind=%s AND j.resource_id=%s AND j.state='final_protected' AND j.final_ack IS NOT NULL AND j.expected_revision+1=%s AND i.final_revision=%s AND i.deleted_at=%s",
+                "SELECT 1 FROM configuration_delete_jobs j JOIN configuration_identities i USING(tenant_id,resource_kind,resource_id) WHERE j.tenant_id=%s AND j.resource_kind=%s AND j.resource_id=%s AND (j.state='committed' OR (j.state='final_protected' AND j.final_ack IS NOT NULL)) AND j.expected_revision+1=%s AND i.final_revision=%s AND i.deleted_at=%s",
                 (tenant, kind, resource, row["revision"], row["revision"], row["deleted_at"]),
             ).fetchone()
             if not proof:
@@ -142,7 +145,7 @@ def configuration_cleanup_turn(db, *, cursor=None, limit=20):
           UNION SELECT tenant_id,'preset',id FROM preset_revisions
           UNION SELECT tenant_id,resource_kind,resource_id FROM configuration_activity
           UNION SELECT tenant_id,resource_kind,resource_id FROM configuration_delete_jobs
-            WHERE actor_label IS NOT NULL AND state IN ('final_protected','cancelled')) resources"""
+            WHERE actor_label IS NOT NULL AND state IN ('final_protected','committed','cancelled')) resources"""
         args = []
         if cursor is not None:
             query += " WHERE (tenant_id,kind,id)>(%s,%s,%s)"
