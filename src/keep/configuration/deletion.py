@@ -6,6 +6,7 @@ never spans SQL locks.
 """
 
 from dataclasses import asdict
+import re
 from uuid import uuid4
 
 from fastapi import APIRouter, Request
@@ -15,7 +16,8 @@ from psycopg.types.json import Jsonb
 
 from keep.access import ROLE_RANK, authorize, effective_role
 from keep.alerts.routes import delete_command
-from keep.configuration.routes import TABLES, get_definition, public
+from keep.configuration.read_routes import reference_state
+from keep.configuration.routes import TABLES, get_definition, public, record_revision
 from keep.models import uuid_string
 from keep.recovery.evidence import Evidence, append_verified
 from keep.shared.errors import AppError, unavailable
@@ -43,6 +45,75 @@ def _references(conn, tenant, resource):
                 "references": f"/api/tenants/{tenant}/presets/{resource}/references",
             },
         )
+
+
+def _expected_references(request):
+    """The quoted reference revision of If-References-Match, or None without it (REV-88)."""
+    value = request.headers.get("if-references-match")
+    if value is None:
+        return None
+    if not re.fullmatch(r'"[0-9a-f]{64}"', value):
+        raise AppError("invalid_command", "Quoted reference revision required.", 422)
+    return value[1:-1]
+
+
+def _check_references(conn, tenant, resource, expected):
+    """Refuse unless the preset's current references are exactly the confirmed set."""
+    state = reference_state(conn, tenant, resource)
+    if state["revision"] != expected:
+        raise AppError(
+            "references_changed",
+            "The dashboard panels that use this preset changed. Review them again.",
+            409,
+            fields={
+                "reference_count": str(state["total"]),
+                "reference_revision": state["revision"],
+                "references": f"/api/tenants/{tenant}/presets/{resource}/references",
+            },
+        )
+
+
+def _remove_panels(conn, tenant, resource, now, actor, command_id):
+    """Remove the preset's panels; each dashboard gets a new revision (REV-88).
+
+    The caller holds the configuration guard and the locked preset. Dashboards lock
+    in ID order; only the matching panel rows change, the others are not rewritten.
+    Returns (removed panel count, [{id, revision}]).
+    """
+    dashboards = conn.execute(
+        "SELECT DISTINCT d.id FROM dashboard_panels p JOIN dashboards d ON d.tenant_id=p.tenant_id AND d.id=p.dashboard_id "
+        "WHERE p.tenant_id=%s AND p.preset_id=%s AND d.deleted_at IS NULL ORDER BY d.id",
+        (tenant, resource),
+    ).fetchall()
+    removed, changed = 0, []
+    for dashboard in dashboards:
+        row = conn.execute(
+            "SELECT revision FROM dashboards WHERE tenant_id=%s AND id=%s AND deleted_at IS NULL FOR UPDATE",
+            (tenant, dashboard["id"]),
+        ).fetchone()
+        removed += conn.execute(
+            "DELETE FROM dashboard_panels WHERE tenant_id=%s AND dashboard_id=%s AND preset_id=%s",
+            (tenant, dashboard["id"], resource),
+        ).rowcount
+        rev = row["revision"] + 1
+        conn.execute(
+            "UPDATE dashboards SET revision=%s,updated_at=%s,updated_by=%s WHERE tenant_id=%s AND id=%s",
+            (rev, now, actor["id"], tenant, dashboard["id"]),
+        )
+        record_revision(
+            conn,
+            tenant,
+            "dashboards",
+            dashboard["id"],
+            rev,
+            row["revision"],
+            actor,
+            command_id,
+            now,
+            ["panels"],
+        )
+        changed.append({"id": str(dashboard["id"]), "revision": str(rev)})
+    return removed, changed
 
 
 def _evidence(job, state):
@@ -259,6 +330,7 @@ def delete(request, tenant_id, resource_id, table):
     except ValueError:
         raise AppError("invalid_identifier", "Canonical UUID required.") from None
     body = delete_command(request)
+    references = _expected_references(request) if table == "presets" else None
     database = request.app.state.db
     store = getattr(request.app.state, "recovery_store", None)
     with database.transaction() as conn:
@@ -269,6 +341,10 @@ def delete(request, tenant_id, resource_id, table):
             f":{resource_id}" if table == "presets" else ""
         )
         payload = {**body.model_dump(), "resource_id": resource_id, "resource_kind": table[:-1]}
+        if references is not None:
+            # Only commands that confirm a reference set carry it, so earlier
+            # commands and jobs keep their fingerprints (REV-88).
+            payload["expected_references"] = references
         prior, fingerprint = command_result(conn, scope, body.command_id, payload)
         job = conn.execute(
             "SELECT * FROM configuration_delete_jobs WHERE tenant_id=%s AND scope=%s AND command_id=%s",
@@ -287,8 +363,10 @@ def delete(request, tenant_id, resource_id, table):
             _guard(conn, tenant_id)
             row = get_definition(conn, tenant_id, table, resource_id, True)
             revision(row, body.expected_revision)
-            if table == "presets":
+            if table == "presets" and references is None:
                 _references(conn, tenant_id, resource_id)
+            elif table == "presets":
+                _check_references(conn, tenant_id, resource_id, references)
             pending = conn.execute(
                 "SELECT 1 FROM configuration_delete_jobs WHERE tenant_id=%s AND resource_kind=%s AND resource_id=%s AND (state IN ('prepared','deleted') OR (state='cancelled' AND cancel_ack IS NULL))",
                 (tenant_id, table[:-1], resource_id),
@@ -301,6 +379,11 @@ def delete(request, tenant_id, resource_id, table):
                 )
             # REV-87: commit in this transaction with no recovery evidence.
             now = conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+            if references is not None:
+                # REV-88: the confirmed panels go with the preset, in this transaction.
+                removed, dashboards = _remove_panels(
+                    conn, tenant_id, resource_id, now, actor, body.command_id
+                )
             receipt = _commit(
                 conn,
                 tenant_id,
@@ -312,6 +395,8 @@ def delete(request, tenant_id, resource_id, table):
                 actor["display_name"],
                 body.command_id,
             )
+            if references is not None:
+                receipt["data"].update(removed_panels=str(removed), dashboards=dashboards)
             # The job precedes the receipt so its retention entry links to it. A
             # committed job holds no evidence and no copy of the receipt.
             conn.execute(

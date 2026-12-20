@@ -176,7 +176,19 @@ def save(request, tenant, table, body, resource_id=None):
         )
         if table == "dashboards":
             for preset_id in sorted(referenced_presets_of(body.panels)):
-                get_definition(conn, tenant, "presets", preset_id, True)
+                try:
+                    get_definition(conn, tenant, "presets", preset_id, True)
+                except AppError as error:
+                    if error.code == "not_found" and resource_id:
+                        # A draft older than a preset delete that removed its panels
+                        # (REV-88) is stale, not missing; a deleted dashboard stays 404.
+                        stored = conn.execute(
+                            "SELECT revision FROM dashboards WHERE tenant_id=%s AND id=%s AND deleted_at IS NULL",
+                            (tenant, resource_id),
+                        ).fetchone()
+                        if stored:
+                            revision(stored, body.expected_revision)
+                    raise
             # Images lock after presets and before dashboard rows (REV-62).
             lock_images(conn, tenant, images_of(body.panels))
             for panel in body.panels:
@@ -300,6 +312,33 @@ def write_revision(
                     Jsonb(panel_content(panel)),
                 ),
             )
+    changed = sorted(
+        key for key, value in definition.items() if not previous or public(previous)[key] != value
+    )
+    result = record_revision(
+        conn,
+        tenant,
+        table,
+        resource_id,
+        rev,
+        previous["revision"] if previous else None,
+        actor,
+        command_id,
+        now,
+        changed,
+    )
+    return result, rev
+
+
+def record_revision(
+    conn, tenant, table, resource_id, rev, before, actor, command_id, now, changed_fields
+):
+    """Snapshot, activity and live hint for a revision already stored in its rows.
+
+    ``before`` is the previous revision (None for a creation). Shared by
+    ``write_revision`` and the preset delete that removes its panels (REV-88).
+    Returns the stored row.
+    """
     result = get_definition(conn, tenant, table, resource_id)
     conn.execute(
         sql.SQL(
@@ -331,18 +370,14 @@ def write_revision(
             table[:-1],
             resource_id,
             rev,
-            "updated" if previous else "created",
+            "updated" if before is not None else "created",
             command_id,
             actor["id"],
             actor["display_name"],
-            previous["revision"] if previous else None,
+            before,
             rev,
             now,
-            sorted(
-                key
-                for key, value in definition.items()
-                if not previous or public(previous)[key] != value
-            ),
+            changed_fields,
         ),
     )
     conn.execute(query, values)
@@ -350,7 +385,7 @@ def write_revision(
         "UPDATE tenant_view_state SET view_generation=view_generation+1,resource_generation=resource_generation+1 WHERE tenant_id=%s",
         (tenant,),
     )
-    return result, rev
+    return result
 
 
 def public(row):
