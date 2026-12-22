@@ -6,7 +6,7 @@ See [system design](https://github.com/keep-alert-operations/keep-design), [work
 
 ## Development
 
-Use Python 3.13, Poetry 2.3.1 and the committed `poetry.lock`. Configure Git authentication for the
+Use Python 3.13, Poetry 2.3 (2.3.1 or newer) and the committed `poetry.lock`. Configure Git authentication for the
 private organization repositories before resolving internal dependencies.
 
 ```powershell

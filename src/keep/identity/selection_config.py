@@ -160,10 +160,12 @@ def configured_search(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> ADAPISearch | None:
-    """The picker search over ``KEEP_ADAPI_URL``, or None without ADAPI settings.
+    """The picker search over ``KEEP_ADAPI_URL``, or None without usable ADAPI settings.
 
     Without it, pickers list Keep's saved principals only (labelled as cached).
     """
-    if not settings.adapi_url or settings.adapi_client_id is None:
+    try:
+        config = ADAPIConfig.from_settings(settings)
+    except ValueError:  # not configured, or an unusable CA file (REV-89); sign-in logs it
         return None
-    return ADAPISearch(ADAPIConfig.from_settings(settings), cache=cache, transport=transport)
+    return ADAPISearch(config, cache=cache, transport=transport)

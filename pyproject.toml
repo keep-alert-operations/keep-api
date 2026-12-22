@@ -42,7 +42,7 @@ keep-api = "keep.api_cli:main"
 allow-direct-references = true
 
 [tool.poetry]
-requires-poetry = "==2.3.1"
+requires-poetry = ">=2.3.1,<2.4"
 packages = [
   { include = "keep", from = "src" },
 ]

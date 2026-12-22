@@ -264,12 +264,14 @@ class PickSaver:
 
     @classmethod
     def from_settings(cls, db: Any, settings: Any) -> PickSaver | None:
-        """None unless ADAPI and the super-admin group are configured."""
-        if not settings.adapi_url or settings.adapi_client_id is None:
-            return None
+        """None unless ADAPI and the super-admin group are configured and usable."""
         if not settings.superadmin_group:
             return None
-        return cls(db, ADAPIConfig.from_settings(settings), settings.superadmin_group)
+        try:
+            config = ADAPIConfig.from_settings(settings)
+        except ValueError:  # not configured, or an unusable CA file (REV-89); sign-in logs it
+            return None
+        return cls(db, config, settings.superadmin_group)
 
     def key(self, username: str) -> PrincipalKey:
         return principal_key(username, self.source)
