@@ -157,7 +157,7 @@ def describe_profile(context: Context) -> Profile:
             ast_nodes=compiler.MAX_AST_NODES,
             depth=compiler.MAX_DEPTH,
             list_members=compiler.MAX_LIST_MEMBERS,
-            compile_timeout_ms=int(compiler.COMPILE_TIMEOUT_SECONDS * 1000),
+            compile_timeout_ms=round(compiler.COMPILE_TIMEOUT_SECONDS * 1000),
         ),
     )
 
