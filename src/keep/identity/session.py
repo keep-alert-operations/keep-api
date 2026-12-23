@@ -116,13 +116,15 @@ register(
     "sign_in_configuration_missing",
     logging.WARNING,
     "Sign-in settings are missing or invalid: KEEP_LDAP_HOST, KEEP_LDAP_BIND_FORMAT, "
-    "KEEP_ADAPI_URL, KEEP_ADAPI_CLIENT_ID and KEEP_SUPERADMIN_GROUP are required",
+    "KEEP_ADAPI_URL, KEEP_ADAPI_CLIENT_ID and KEEP_SUPERADMIN_GROUP are required, and "
+    "KEEP_LDAP_CA_FILE and KEEP_ADAPI_CA_FILE must name usable files when set",
     "Written once per process, without values. Sign-in answers 503 until KEEP_LDAP_HOST, "
     "KEEP_LDAP_BIND_FORMAT, KEEP_ADAPI_URL, KEEP_ADAPI_CLIENT_ID and KEEP_SUPERADMIN_GROUP "
-    "are set and the process is restarted.",
+    "are set, any CA file they name is usable, and the process is restarted.",
     outcome="failure",
     text="sign_in_configuration_missing: KEEP_LDAP_HOST, KEEP_LDAP_BIND_FORMAT, "
-    "KEEP_ADAPI_URL, KEEP_ADAPI_CLIENT_ID and KEEP_SUPERADMIN_GROUP are required",
+    "KEEP_ADAPI_URL, KEEP_ADAPI_CLIENT_ID and KEEP_SUPERADMIN_GROUP are required, and "
+    "KEEP_LDAP_CA_FILE and KEEP_ADAPI_CA_FILE must name usable files when set",
 )
 register(
     "sign_in_publication_fenced",

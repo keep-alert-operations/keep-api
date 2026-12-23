@@ -25,7 +25,7 @@ RUN --mount=type=secret,id=build_environment \
     export PIP_CERT="$SSL_CERT_FILE" REQUESTS_CA_BUNDLE="$SSL_CERT_FILE"; \
     export GIT_SSL_CAINFO="$SSL_CERT_FILE" NODE_EXTRA_CA_CERTS="$SSL_CERT_FILE"; \
     python -m venv /opt/poetry; \
-    /opt/poetry/bin/python -m pip install --no-cache-dir poetry==2.3.1
+    /opt/poetry/bin/python -m pip install --no-cache-dir poetry==2.3.2
 ENV PATH="/opt/poetry/bin:$PATH" POETRY_VIRTUALENVS_IN_PROJECT=true POETRY_SYSTEM_GIT_CLIENT=true
 WORKDIR /app
 COPY pyproject.toml poetry.lock poetry.toml ./

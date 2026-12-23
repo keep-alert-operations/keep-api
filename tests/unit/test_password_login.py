@@ -26,6 +26,8 @@ from keep.http import create_http_app
 from keep.identity import login as ldap_login
 from keep.identity import session
 from keep.identity.directory import DirectoryUnavailable
+from keep.identity.saver import PickSaver
+from keep.identity.selection_config import configured_search
 
 ORIGIN = "https://app.example"
 PASSWORD = "Pass-סיסמה-Keep-42"
@@ -371,6 +373,22 @@ def test_missing_sign_in_settings_answer_503_while_the_app_serves(api):
     for missing in ({"adapi_url": None}, {"adapi_client_id": None}, {"superadmin_group": None}):
         with TestClient(api.build(**missing), base_url=ORIGIN) as client:
             assert post(client, credentials()).status_code == 503
+
+
+@pytest.mark.parametrize("content", [None, b"not a certificate"])
+def test_an_unusable_adapi_ca_file_answers_503_while_the_app_serves(api, tmp_path, content):
+    """Requirements: REV-89. The application starts, and pickers fall back to saved people."""
+    path = tmp_path / "ca.pem"
+    if content is not None:
+        path.write_bytes(content)
+    with TestClient(api.build(adapi_ca_file=path), base_url=ORIGIN) as client:
+        response = post(client, credentials())
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "sign_in_unavailable"
+        assert client.get("/auth/session").status_code == 401
+    configured = settings(adapi_ca_file=path)
+    assert configured_search(configured) is None
+    assert PickSaver.from_settings(None, configured) is None
 
 
 def test_a_changed_person_is_published_and_signs_in(api, monkeypatch):

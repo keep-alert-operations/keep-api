@@ -69,10 +69,8 @@ def test_same_pit_clock_exact_totals_dedup_and_pre_snapshot_watermark(expression
     assert batch.counts == {"all": 12, "recent": 3, "duplicate": 12}
     assert batch.watermark["searchable_seq"] == 8
     assert batch.observed["searchable_seq"] == 14 and batch.updating
-    assert client.calls[0] == (
-        "open",
-        {"index": "alerts", "keep_alive": "30s", "allow_partial_search_results": False},
-    )
+    # Older Elasticsearch 8 refuses any other parameter here (REV-89).
+    assert client.calls[0] == ("open", {"index": "alerts", "keep_alive": "30s"})
     searches = client.calls[1][1]["searches"]
     assert len(searches) == 4
     for body in searches[1::2]:
