@@ -3,6 +3,7 @@ from typing import Literal
 from uuid import uuid4
 from psycopg.types.json import Jsonb
 from fastapi import APIRouter, Request
+from pydantic import Field, field_validator
 
 from keep.access import authorize, assignee
 from keep.alerts.state import retained, pending
@@ -23,6 +24,7 @@ from keep.shared.display_names import (
     documented,
     enrich_incidents,
 )
+from keep.models import Command, uuid_string
 from keep.shared.errors import AppError
 from keep.incidents.tickets import link_allowed
 from keep.shared.transactions import coordinator, command_result, revision, save_result
@@ -45,6 +47,94 @@ from keep.incidents.state import (
 router = APIRouter(prefix="/api/tenants/{tenant_id}/incidents", tags=["incidents"])
 
 
+class IncidentMoveToNew(IncidentCreate):
+    """Create an incident and move alerts into it from the one that owns them (REV-90)."""
+
+    source_id: str
+    source_revision: str
+    alert_ids: list[str] = Field(min_length=1, max_length=100)
+    _source = field_validator("source_id")(uuid_string)
+    _revision = field_validator("source_revision")(Command.revision.__func__)
+
+
+def insert_incident(conn, tenant_id, body, now):
+    """Insert an open manual incident with its first cycle, and return its ID."""
+    incident_id, cycle_id = uuid4(), uuid4()
+    conn.execute(
+        "INSERT INTO incident_identities(id,tenant_id) VALUES(%s,%s)", (incident_id, tenant_id)
+    )
+    conn.execute(
+        "INSERT INTO incidents(id,tenant_id,title,description,severity,status,origin,cycle_id,created_at,updated_at,last_activity) VALUES(%s,%s,%s,%s,%s,'open','manual',%s,%s,%s,%s)",
+        (
+            incident_id,
+            tenant_id,
+            body.title,
+            body.description,
+            body.severity,
+            cycle_id,
+            now,
+            now,
+            now,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO incident_cycles(tenant_id,incident_id,id,opened_at) VALUES(%s,%s,%s,%s)",
+        (tenant_id, incident_id, cycle_id, now),
+    )
+    return incident_id
+
+
+def record_created(conn, tenant_id, incident_id, body, now, actor):
+    conn.execute(
+        "INSERT INTO incident_activity(tenant_id,incident_id,id,kind,recorded_at,actor_id,evidence) VALUES(%s,%s,%s,%s,%s,%s,%s)",
+        (
+            tenant_id,
+            incident_id,
+            uuid4(),
+            "created",
+            now,
+            actor["id"],
+            # REV-79: an approved assistant item also records via and proposal_id.
+            Jsonb({**body.model_dump(exclude={"command_id"}), **(current_via() or {})}),
+        ),
+    )
+
+
+def owned_alerts(conn, tenant_id, alert_ids, source_id):
+    """Lock the alerts and require that the source incident owns every one."""
+    alerts = {key: retained(conn, tenant_id, key, True) for key in sorted(alert_ids)}
+    for key, row in alerts.items():
+        pending(conn, tenant_id, row)
+        owner = conn.execute(
+            "SELECT incident_id FROM alert_active_ownership WHERE tenant_id=%s AND alert_id=%s",
+            (tenant_id, key),
+        ).fetchone()
+        if not owner or str(owner["incident_id"]) != source_id:
+            raise AppError(
+                "ownership_conflict", "Selection must belong to the source incident.", 409
+            )
+    return alerts
+
+
+def transfer(conn, tenant_id, alerts, source_id, destination_id, now, actor, catalog):
+    """Move ownership of the locked alerts from one incident to another."""
+    for key, row in alerts.items():
+        conn.execute(
+            "UPDATE incident_alert_links SET unlinked_at=%s WHERE tenant_id=%s AND incident_id=%s AND alert_id=%s",
+            (now, tenant_id, source_id, key),
+        )
+        conn.execute(
+            "INSERT INTO incident_alert_links(tenant_id,incident_id,alert_id,linked_at) VALUES(%s,%s,%s,%s) ON CONFLICT(tenant_id,incident_id,alert_id) DO UPDATE SET linked_at=EXCLUDED.linked_at,unlinked_at=NULL",
+            (tenant_id, destination_id, key, now),
+        )
+        conn.execute(
+            "UPDATE alert_active_ownership SET incident_id=%s WHERE tenant_id=%s AND alert_id=%s",
+            (destination_id, tenant_id, key),
+        )
+        boundary(conn, tenant_id, key, now)
+        alert_link_change(conn, row, now, actor["id"], "incident-move", catalog)
+
+
 @router.post("", status_code=201)
 def create(tenant_id: str, body: IncidentCreate, request: Request):
     catalog = request_catalog(request, tenant_id, alert_ids=body.alert_ids)
@@ -56,43 +146,10 @@ def create(tenant_id: str, body: IncidentCreate, request: Request):
             return result
         _, now = coordinator(conn, tenant_id)
         lock_catalog(conn, catalog, targets=body.alert_ids)
-        incident_id, cycle_id = uuid4(), uuid4()
-        conn.execute(
-            "INSERT INTO incident_identities(id,tenant_id) VALUES(%s,%s)", (incident_id, tenant_id)
-        )
-        conn.execute(
-            "INSERT INTO incidents(id,tenant_id,title,description,severity,status,origin,cycle_id,created_at,updated_at,last_activity) VALUES(%s,%s,%s,%s,%s,'open','manual',%s,%s,%s,%s)",
-            (
-                incident_id,
-                tenant_id,
-                body.title,
-                body.description,
-                body.severity,
-                cycle_id,
-                now,
-                now,
-                now,
-            ),
-        )
-        conn.execute(
-            "INSERT INTO incident_cycles(tenant_id,incident_id,id,opened_at) VALUES(%s,%s,%s,%s)",
-            (tenant_id, incident_id, cycle_id, now),
-        )
+        incident_id = insert_incident(conn, tenant_id, body, now)
         row = get_incident(conn, tenant_id, incident_id)
         link_set(conn, tenant_id, row, body.alert_ids, now, actor["id"], catalog=catalog)
-        conn.execute(
-            "INSERT INTO incident_activity(tenant_id,incident_id,id,kind,recorded_at,actor_id,evidence) VALUES(%s,%s,%s,%s,%s,%s,%s)",
-            (
-                tenant_id,
-                incident_id,
-                uuid4(),
-                "created",
-                now,
-                actor["id"],
-                # REV-79: an approved assistant item also records via and proposal_id.
-                Jsonb({**body.model_dump(exclude={"command_id"}), **(current_via() or {})}),
-            ),
-        )
+        record_created(conn, tenant_id, incident_id, body, now, actor)
         update_tokens(conn, tenant_id, incident_id)
         conn.execute(
             "UPDATE tenant_view_state SET view_generation=view_generation+1,resource_generation=resource_generation+1 WHERE tenant_id=%s",
@@ -433,32 +490,8 @@ def move(tenant_id: str, body: IncidentMove, request: Request):
         revision(destination, body.destination_revision)
         if source["status"] == "resolved" or destination["status"] == "resolved":
             raise AppError("incident_resolved", "Both incidents must be active.", 409)
-        alerts = {key: retained(conn, tenant_id, key, True) for key in sorted(body.alert_ids)}
-        for key, row in alerts.items():
-            pending(conn, tenant_id, row)
-            owner = conn.execute(
-                "SELECT incident_id FROM alert_active_ownership WHERE tenant_id=%s AND alert_id=%s",
-                (tenant_id, key),
-            ).fetchone()
-            if not owner or str(owner["incident_id"]) != body.source_id:
-                raise AppError(
-                    "ownership_conflict", "Selection must belong to the source incident.", 409
-                )
-        for key, row in alerts.items():
-            conn.execute(
-                "UPDATE incident_alert_links SET unlinked_at=%s WHERE tenant_id=%s AND incident_id=%s AND alert_id=%s",
-                (now, tenant_id, body.source_id, key),
-            )
-            conn.execute(
-                "INSERT INTO incident_alert_links(tenant_id,incident_id,alert_id,linked_at) VALUES(%s,%s,%s,%s) ON CONFLICT(tenant_id,incident_id,alert_id) DO UPDATE SET linked_at=EXCLUDED.linked_at,unlinked_at=NULL",
-                (tenant_id, body.destination_id, key, now),
-            )
-            conn.execute(
-                "UPDATE alert_active_ownership SET incident_id=%s WHERE tenant_id=%s AND alert_id=%s",
-                (body.destination_id, tenant_id, key),
-            )
-            boundary(conn, tenant_id, key, now)
-            alert_link_change(conn, row, now, actor["id"], "incident-move", catalog)
+        alerts = owned_alerts(conn, tenant_id, body.alert_ids, body.source_id)
+        transfer(conn, tenant_id, alerts, body.source_id, body.destination_id, now, actor, catalog)
         for incident in (source, destination):
             activity(
                 conn, incident, now, actor["id"], "move", body.model_dump(exclude={"command_id"})
@@ -479,5 +512,60 @@ def move(tenant_id: str, body: IncidentMove, request: Request):
             resources=[
                 (tenant_id, "incident", body.source_id),
                 (tenant_id, "incident", body.destination_id),
+            ],
+        )
+
+
+@router.post("/move-to-new", status_code=201)
+def move_to_new(tenant_id: str, body: IncidentMoveToNew, request: Request):
+    catalog = request_catalog(request, tenant_id, alert_ids=body.alert_ids)
+    with request.app.state.db.transaction() as conn:
+        actor, _, _ = authorize(conn, request, tenant_id, "edit", mutation=True)
+        scope = f"{tenant_id}:{actor['id']}:incident-move-to-new"
+        result, fp = command_result(conn, scope, body.command_id, body.model_dump())
+        if result is not None:
+            return result
+        _, now = coordinator(conn, tenant_id)
+        lock_catalog(conn, catalog, targets=body.alert_ids, incidents=[body.source_id])
+        source = get_incident(conn, tenant_id, body.source_id, True)
+        revision(source, body.source_revision)
+        if source["status"] == "resolved":
+            raise AppError("incident_resolved", "The source incident must be active.", 409)
+        alerts = owned_alerts(conn, tenant_id, body.alert_ids, body.source_id)
+        incident_id = insert_incident(conn, tenant_id, body, now)
+        transfer(conn, tenant_id, alerts, body.source_id, incident_id, now, actor, catalog)
+        record_created(conn, tenant_id, incident_id, body, now, actor)
+        update_tokens(conn, tenant_id, incident_id)
+        # Also advances the view generation for the new incident.
+        activity(
+            conn,
+            source,
+            now,
+            actor["id"],
+            "move",
+            {
+                "source_id": body.source_id,
+                "destination_id": str(incident_id),
+                "source_revision": body.source_revision,
+                "alert_ids": body.alert_ids,
+            },
+        )
+        flush_inline_effects(conn)
+        return save_result(
+            conn,
+            scope,
+            body.command_id,
+            fp,
+            {
+                "data": {
+                    "source": wire(get_incident(conn, tenant_id, body.source_id)),
+                    "destination": wire(get_incident(conn, tenant_id, incident_id)),
+                },
+                "meta": {},
+            },
+            201,
+            resources=[
+                (tenant_id, "incident", body.source_id),
+                (tenant_id, "incident", incident_id),
             ],
         )
