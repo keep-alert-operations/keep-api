@@ -91,6 +91,9 @@ class ScreenContext(StrictModel):
 class MessageBody(CommandBody):
     text: Annotated[str, Field(min_length=1, max_length=MAX_MESSAGE)]
     context: ScreenContext
+    # Try again names the message whose turn failed; this one takes its place (assistant 4).
+    replaces_message_id: str | None = None
+    _replaces = field_validator("replaces_message_id")(_uuid)
 
     @field_validator("text")
     @classmethod

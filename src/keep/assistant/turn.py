@@ -11,7 +11,8 @@ then ``message`` (the stored reply), ``proposal`` when the reply prepared a chan
 ``error`` when the turn failed, and ``done``; ``: ping`` every 15 seconds. ``chat`` comes
 once the assistant has named a new chat, at any point before ``done``. A message retried
 with the same ``command_id`` replays the stored turn as the same events, without ``chat``
-and without calling the model.
+and without calling the model. Try again on a failed turn is a new message that names the
+failed one: it takes its place in the chat.
 """
 
 from __future__ import annotations
@@ -99,10 +100,14 @@ def proposal_event(view, replaced=()):
 
 
 def turn_event(user):
-    """The stored user message, and the IDs of the waiting proposals it cancelled
-    (REV-81). IDs only: a cancelled card can be large, and the event has no fallback."""
+    """The stored user message, the IDs of the messages it replaced (Try again) and those
+    of the waiting proposals it cancelled (REV-81). IDs only: a cancelled card can be
+    large, and the event has no fallback."""
     data: dict[str, object] = {"user_message": views.message(user)}
-    cancelled = (user["body"].get("turn") or {}).get("cancelled_proposal_ids")
+    state = user["body"].get("turn") or {}
+    if state.get("replaced_message_ids"):
+        data["replaced_message_ids"] = state["replaced_message_ids"]
+    cancelled = state.get("cancelled_proposal_ids")
     if cancelled:
         text = event("turn", {**data, "cancelled_proposal_ids": cancelled})
         if len(text.encode()) <= EVENT_LIMIT:
@@ -126,6 +131,8 @@ def fingerprint(chat_id, body):
     if not payload["context"]["selected_alert_ids"]:
         # As before REV-80, so a retry that crosses its deployment still replays.
         del payload["context"]["selected_alert_ids"]
+    if payload["replaces_message_id"] is None:
+        del payload["replaces_message_id"]  # as before Try again named what it replaces
     return payload
 
 
@@ -250,6 +257,22 @@ def _history(conn, tenant, chat_id, rows=None):
     return result[first:]
 
 
+def _failed_attempt(conn, tenant, chat_id, message_id):
+    """The messages Try again replaces: the user message and what its turn kept. None when
+    that turn answered, prepared a change or is still marked running: work is never hidden,
+    and a retry is never refused for it (assistant 4)."""
+    row = store.message(conn, tenant, chat_id, message_id)
+    body = row["body"] if row is not None else {}
+    state = body.get("turn") or {}
+    if (
+        state.get("state") not in ("failed", "cancelled")
+        or state.get("proposal_id")
+        or body.get("replaced_by")
+    ):
+        return []
+    return [str(row["id"]), *filter(None, [state.get("assistant_message_id")])]
+
+
 def begin(request, tenant, chat_id, body):
     """Store the user message (with its receipt); the new Turn, or replayed events."""
     with request.app.state.db.transaction() as conn:
@@ -277,6 +300,13 @@ def begin(request, tenant, chat_id, body):
         state = {"state": "running", "started_at": now.isoformat()}
         if cancelled:
             state["cancelled_proposal_ids"] = cancelled
+        replaced = (
+            _failed_attempt(conn, tenant, chat_id, body.replaces_message_id)
+            if body.replaces_message_id
+            else []
+        )
+        if replaced:
+            state["replaced_message_ids"] = replaced
         user = store.insert_message(
             conn,
             tenant,
@@ -285,6 +315,9 @@ def begin(request, tenant, chat_id, body):
             {"text": body.text, "context_label": label, "screen": screen, "turn": state},
             body.command_id,
         )
+        if replaced:
+            memory.lock(conn, tenant, actor["id"])
+            store.mark_replaced(conn, tenant, chat_id, replaced, user["id"])
         title = store.title_from(body.text) if first and chat["title"] == store.NEW_CHAT else None
         store.touch(conn, tenant, chat_id, title)
         save_result(

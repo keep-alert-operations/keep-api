@@ -127,18 +127,28 @@ def title_from(text):
     return line if len(line) <= TITLE_LENGTH else line[: TITLE_LENGTH - 1].rstrip() + "…"
 
 
-def messages(conn, tenant, chat_id, *, last=None):
+def messages(conn, tenant, chat_id, *, last=None, replaced=False):
+    """The chat's messages, oldest first. Attempts that Try again replaced are left out:
+    only the review service reads them (``replaced=True``; assistant 4)."""
+    where = "FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s"
+    if not replaced:
+        where += " AND body->>'replaced_by' IS NULL"
     if last is None:
-        return conn.execute(
-            "SELECT * FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s ORDER BY seq",
-            (tenant, chat_id),
-        ).fetchall()
+        return conn.execute(f"SELECT * {where} ORDER BY seq", (tenant, chat_id)).fetchall()
     rows = conn.execute(
-        "SELECT * FROM assistant_messages WHERE tenant_id=%s AND chat_id=%s ORDER BY seq DESC"
-        " LIMIT %s",
-        (tenant, chat_id, last),
+        f"SELECT * {where} ORDER BY seq DESC LIMIT %s", (tenant, chat_id, last)
     ).fetchall()
     return rows[::-1]
+
+
+def mark_replaced(conn, tenant, chat_id, message_ids, by):
+    """Hide a failed attempt behind the message that replaced it. The caller holds the chat
+    row lock, then the user's memory lock: Clear everything rewrites replies under it."""
+    conn.execute(
+        "UPDATE assistant_messages SET body=body||jsonb_build_object('replaced_by',%s::text)"
+        " WHERE tenant_id=%s AND chat_id=%s AND id=ANY(%s::uuid[])",
+        (str(by), tenant, chat_id, message_ids),
+    )
 
 
 def replies_with_buttons(conn, tenant, chat_id):
