@@ -154,7 +154,7 @@ def read(conn, review):
     review.cleared_at = memory.cleared_at(conn, tenant, principal)
     every = [
         row
-        for row in store.messages(conn, tenant, chat["id"])
+        for row in store.messages(conn, tenant, chat["id"], replaced=True)
         if row["created_at"] <= chat["updated_at"]
     ]
     sent = [row for row in every if row["created_at"] >= first]
