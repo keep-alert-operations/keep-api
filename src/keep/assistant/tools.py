@@ -1336,8 +1336,10 @@ def propose_tool(operation):
         return Outcome(
             {
                 "prepared": True,
-                "title": document["title"],
-                "items": len(document["items"]),
+                # The model checks these against its call. "title" read as the title of a
+                # new incident, and the number of items as that of a dashboard's panels.
+                "heading": document["title"],
+                "card": operation.contents(document["items"]),
                 "footnote": document.get("footnote"),
                 "note": "The user sees the change card and decides. Nothing has changed.",
             },

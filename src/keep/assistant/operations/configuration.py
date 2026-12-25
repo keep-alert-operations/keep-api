@@ -1442,6 +1442,10 @@ class DashboardCreate(DashboardOperation):
     def title(self, conn, ctx, args, count):
         return f"New dashboard {quoted(args.name.strip())}"
 
+    def contents(self, items):
+        panels = items[0]["payload"]["panels"]
+        return f"{super().contents(items)} with {plural(len(panels), 'panel')}"
+
     def preview(self, conn, ctx, target):
         specs = target["panels"]
         names = preset_names(conn, ctx, [], [spec["preset_id"] for spec in specs])
