@@ -270,6 +270,22 @@ def test_creates_notes_added_and_tickets_have_no_undo():
     assert operations.inverse_of(unapplied) is None
 
 
+# What the model hears of a card --------------------------------------------------------
+
+
+def test_the_model_hears_what_an_incident_card_holds():
+    """Requirements: REV-79; assistant 6. One incident is one item however many alerts it
+    gains or loses, and a new one's card is headed only "New incident"; a change to
+    several incidents counts them."""
+    new = create_item()
+    new["payload"]["alert_ids"] = [ALERT, SECOND]
+    assert op("incident.create").contents([new]) == ("1 incident “Checkout slow” with 2 alerts")
+    for kind in ("incident.link_alerts", "incident.unlink_alerts", "incident.move_alerts"):
+        held = item(kind, {"alert_ids": [ALERT, SECOND]})
+        assert op(kind).contents([held]) == "2 alerts"
+    assert op("incident.resolve").contents([item("incident.resolve")] * 2) == "2 incidents"
+
+
 # Create: severity chosen on the card ---------------------------------------------------
 
 

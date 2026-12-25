@@ -350,6 +350,11 @@ def for_move(conn, ctx, source_id, destination_id, alert_ids):
     return plan
 
 
+def alerts_text(items):
+    """How many alerts the one item of a membership change (or a new incident) holds."""
+    return plural(len(items[0]["payload"]["alert_ids"]), "alert")
+
+
 def alerts_row(alerts, key):
     value = {"added": [], "removed": [], "kept": []}
     value[key] = unique_titles(alert_title(alert) for alert in alerts)
@@ -479,6 +484,9 @@ class Create(IncidentOperation):
 
     def title(self, conn, ctx, args, count):
         return "New incident"
+
+    def contents(self, items):
+        return f"{super().contents(items)} with {alerts_text(items)}"
 
     def preview(self, conn, ctx, target):
         plan = for_link(conn, ctx, None, target["alert_ids"])
@@ -901,6 +909,9 @@ class LinkAlerts(IncidentOperation):
             ]
         return alerts_title("Link", len(plan.change))
 
+    def contents(self, items):
+        return alerts_text(items)
+
     def preview(self, conn, ctx, target):
         incident = _incident(conn, ctx, target["incident_id"])
         _active(incident)
@@ -968,6 +979,9 @@ class UnlinkAlerts(IncidentOperation):
         except AppError:
             return "Unlink alerts"
         return alerts_title("Unlink", len(plan.change))
+
+    def contents(self, items):
+        return alerts_text(items)
 
     def preview(self, conn, ctx, target):
         incident = _incident(conn, ctx, target["incident_id"])
@@ -1053,6 +1067,9 @@ class MoveAlerts(IncidentOperation):
         except AppError:
             return "Move alerts"
         return alerts_title("Move", len(plan.change))
+
+    def contents(self, items):
+        return alerts_text(items)
 
     def guarded(self, item):
         return [item["payload"]["source_id"], item["target"]["id"]]

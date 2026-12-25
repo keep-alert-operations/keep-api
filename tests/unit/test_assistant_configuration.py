@@ -8,13 +8,14 @@ text the change card shows. Previews against real rows are delivery's
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from keep.assistant import operations
+from keep.assistant import operations, tools
 from keep.assistant.operations import ProposalRefused, configuration as cfg
 from keep.cel.compiler import PROFILE
 from keep.shared.errors import AppError
@@ -260,6 +261,35 @@ def test_unchanged_notes_name_what_was_left_out():
         op("maintenance.disable").unchanged_note(1) == "1 window already turned off was left out."
     )
     assert op("rule.enable").unchanged_note(2) == "2 rules already turned on were left out."
+
+
+# What the model hears of a card -------------------------------------------------
+
+
+def test_the_model_hears_what_a_new_dashboard_card_holds(monkeypatch):
+    """Requirements: REV-79; assistant 6. The card is one item however many panels it
+    lists; told only that, the model warned that four of five panels were missing."""
+    presets = {preset: f"Preset {n}" for n, preset in enumerate(ids(5), 1)}
+
+    class Presets:
+        def execute(self, query, values):
+            rows = [{"id": i, "name": presets[i]} for i in values[1]] if "presets" in query else []
+            return SimpleNamespace(fetchall=lambda: rows, fetchone=lambda: None)
+
+    monkeypatch.setattr(cfg, "unique_name", lambda *_: None)
+    monkeypatch.setattr("keep.access.authorize", lambda *_: ({"id": ids()[0]}, None, "edit"))
+    db = SimpleNamespace(transaction=lambda: nullcontext(Presets()))
+    turn = SimpleNamespace(
+        request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(db=db))),
+        tenant_id=ids()[0],
+        tenant={"kind": "specific"},
+    )
+    parsed = args("dashboard.create", name="Payments", panels=[{"preset_id": i} for i in presets])
+    outcome = tools.propose_tool(op("dashboard.create")).run(turn, parsed)
+    (card,) = outcome.proposal["items"]
+    assert len(card["payload"]["panels"]) == 5
+    assert outcome.data["card"] == "1 dashboard “Payments” with 5 panels"
+    assert not {"items", "title"} & set(outcome.data)
 
 
 # Undo inverses ------------------------------------------------------------------

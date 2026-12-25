@@ -50,6 +50,9 @@ How to add an operation
      ``before`` uses. Undo runs without a preview, so an item whose values are no
      longer these was changed since and is not undone. The default is the payload;
      override it when the payload names or formats them differently.
+   - ``contents(items)``: what the card changes, in words, for the model. The default
+     names a new object and counts the items otherwise ("4 alerts"); override it when
+     one item holds several things, such as a new dashboard's panels.
    - Optionally ``offered(request)`` (False hides the tool, for example while a
      feature is turned off), ``summary(args, ctx)``, ``actions(args)`` and
      ``edit(item, edit)``.
@@ -201,6 +204,12 @@ class Operation:
 
     def edit(self, item, edit):
         raise AppError("invalid_edit", "This item can't be edited before approval.", 422)
+
+    def contents(self, items) -> str:
+        target = items[0]["target"]
+        if "id" not in target:  # new: the card's heading may not name it
+            return f"1 {self.noun[0]} “{target['title']}”"
+        return f"{len(items)} {self.words(len(items))}"
 
     def unchanged_note(self, count):
         return f"{count} {self.words(count)} that would not change {_was(count)} left out."
